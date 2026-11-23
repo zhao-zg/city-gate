@@ -72,6 +72,7 @@
   .app-dot{width:8px;height:8px;border-radius:50%;background:var(--antd-success);flex-shrink:0}
   .app-dot--ios{background:var(--antd-primary)}
   .app-name{font-size:15px;font-weight:600;color:var(--antd-text-primary)}
+  .app-note{margin-top:8px;font-size:13px;color:var(--antd-text-secondary)}
   .app-action{
     display:inline-flex;align-items:center;gap:6px;
     padding:6px 16px;font-size:13px;font-weight:500;line-height:1;
@@ -284,7 +285,9 @@ function renderAppList() {
       '<div class="app-row">' +
         '<div class="app-info"><span class="app-dot"></span><span class="app-name">' + name + '</span></div>' +
         '<button class="app-action app-action--android" data-prefix="' + prefix + '" disabled>竞速中…</button>' +
-      '</div>';
+      '</div>' +
+      (prefix === 'bible' ? '<p class="app-note">推荐使用《电子圣经》（正版）</p>' :
+        prefix === 'sg' ? '<p class="app-note">推荐使用《唱诗歌》软件（大部分资源来自唱诗歌）</p>' : '');
     androidContainer.appendChild(androidCard);
 
     // iOS card
