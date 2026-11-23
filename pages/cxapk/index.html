@@ -297,7 +297,8 @@ function renderAppList() {
       '<div class="app-row">' +
         '<div class="app-info"><span class="app-dot app-dot--ios"></span><span class="app-name">' + name + '</span></div>' +
         '<button class="app-action app-action--ios" data-prefix="' + prefix + '" disabled>竞速中…</button>' +
-      '</div>';
+      '</div>' +
+      (prefix === 'bible' ? '<p class="app-note">推荐使用《电子圣经》（正版）</p>' : '');
     iosContainer.appendChild(iosCard);
   });
 }
