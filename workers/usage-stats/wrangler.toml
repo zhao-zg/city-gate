@@ -1,0 +1,32 @@
+name = "usage-stats"
+main = "src/worker.js"
+compatibility_date = "2024-12-01"
+
+# Bind the admin/report hostnames. Every custom domain must belong to a zone in
+# the same Cloudflare account as the Worker. Clients try usage.1189 first, then
+# fall back to usage.zhaozg when the first domain fails.
+routes = [
+  { pattern = "usage.1189.dpdns.org", custom_domain = true },
+  { pattern = "usage.zhaozg.dpdns.org", custom_domain = true }
+]
+
+# One-time setup (see README.md):
+#   npx wrangler d1 create app-usage-stats
+#   # put the returned database_id here
+#   npx wrangler d1 migrations apply app-usage-stats --remote
+[[d1_databases]]
+binding = "DB"
+database_name = "app-usage-stats"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[vars]
+REPORT_TZ_OFFSET = "8"
+
+[assets]
+directory = "./public"
+
+# Secrets (do not commit values):
+#   npx wrangler secret put ADMIN_USERNAME
+#   npx wrangler secret put ADMIN_PASSWORD
+#   npx wrangler secret put SESSION_SECRET   (use a long random value)

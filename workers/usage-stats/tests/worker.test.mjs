@@ -1,0 +1,240 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { handleRequest } from '../src/worker.js';
+import { addDays, dayKey } from '../src/validation.js';
+
+class FakeStatement {
+  constructor(db, sql) {
+    this.db = db;
+    this.sql = sql;
+    this.args = [];
+  }
+  bind(...args) {
+    this.args = args;
+    return this;
+  }
+  async first() {
+    this.db.calls.push({ method: 'first', sql: this.sql, args: this.args });
+    const result = this.db.firstResult;
+    return typeof result === 'function' ? result(this.sql, this.args) : result;
+  }
+  async run() {
+    this.db.calls.push({ method: 'run', sql: this.sql, args: this.args });
+    return { success: true, meta: {} };
+  }
+  async all() {
+    this.db.calls.push({ method: 'all', sql: this.sql, args: this.args });
+    return { results: [] };
+  }
+}
+
+class FakeD1 {
+  constructor() {
+    this.calls = [];
+    this.batchCalls = [];
+    this.firstResult = null;
+  }
+  prepare(sql) {
+    return new FakeStatement(this, sql);
+  }
+  async batch(statements) {
+    this.batchCalls.push(statements.map((statement) => ({
+      sql: statement.sql,
+      args: statement.args,
+    })));
+    return statements.map(() => ({ success: true }));
+  }
+}
+
+function env(overrides = {}) {
+  return {
+    DB: new FakeD1(),
+    ADMIN_USERNAME: 'admin',
+    ADMIN_PASSWORD: 'correct horse battery staple',
+    SESSION_SECRET: 'test-session-secret',
+    REPORT_TZ_OFFSET: '0',
+    ...overrides,
+  };
+}
+
+function reportPayload() {
+  const today = dayKey(Date.now(), 0);
+  const yesterday = addDays(today, -1);
+  const [year, month, date] = yesterday.split('-').map(Number);
+  return {
+    v: 1,
+    app: 'bible',
+    type: 'open',
+    install_id: '1234567890abcdef',
+    id_source: 'android_id',
+    ts: Date.now(),
+    app_version: '1.0.3',
+    platform: 'android',
+    data: {
+      os_name: 'Android',
+      os_version: '13',
+      device_model: 'Pixel 7',
+      device_manufacturer: 'Google',
+      webview_version: '120.0',
+      screen: { width: 1080, height: 2400, dpr: 2.625 },
+      locale: 'zh-CN',
+      language: 'zh-CN',
+      timezone: 'Asia/Shanghai',
+      network: 'wifi',
+      is_native: true,
+      is_pwa: false,
+    },
+    usage: [{ day_ts: Date.UTC(year, month - 1, date), active_ms: 60000, session_count: 1 }],
+  };
+}
+
+function post(path, body, headers = {}, base = 'https://usage.example') {
+  return new Request(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
+}
+
+test('report endpoint validates, writes an idempotent batch and has CORS', async () => {
+  const envv = env();
+  const response = await handleRequest(post('/v1/report', reportPayload(), {
+    Origin: 'https://bible.example',
+    'CF-Connecting-IP': '198.51.100.7',
+  }), envv);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('access-control-allow-origin'), '*');
+  const body = await response.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.day, undefined);
+  assert.equal(typeof body.ts, 'number');
+  assert.equal(envv.DB.batchCalls.length, 1);
+  assert.equal(envv.DB.batchCalls[0].length, 3);
+  assert.match(envv.DB.batchCalls[0][0].sql, /INSERT INTO installations/);
+  assert.match(envv.DB.batchCalls[0][0].sql, /ON CONFLICT\(app, install_id\) DO UPDATE/);
+  assert.match(envv.DB.batchCalls[0][1].sql, /INSERT INTO daily_usage/);
+  assert.match(envv.DB.batchCalls[0][2].sql, /ON CONFLICT\(app, day, install_id\)/);
+  const args = envv.DB.batchCalls[0][0].args;
+  assert.equal(args[0], 'bible');
+  assert.equal(args[1], '1234567890abcdef');
+  assert.equal(args[2], 'android_id');
+  assert.equal(args[22], 1); // is_native
+  assert.equal(args[23], 0); // is_pwa
+  assert.equal(args[29], '198.51.100.7'); // connection IP
+  assert.equal(args[30], '198.51.100.7'); // original IP equals direct connection
+  assert.equal(args[31], 0); // no proxy signal
+});
+
+test('proxy forwarding headers supply the original IP', async () => {
+  const envv = env();
+  const response = await handleRequest(post('/v1/report', reportPayload(), {
+    'CF-Connecting-IP': '10.0.0.1',
+    'X-Forwarded-For': '203.0.113.9, 10.0.0.1',
+  }), envv);
+  assert.equal(response.status, 200);
+  const args = envv.DB.batchCalls[0][0].args;
+  assert.equal(args[29], '10.0.0.1');
+  assert.equal(args[30], '203.0.113.9');
+  assert.equal(args[31], 1);
+});
+
+test('report preflight/health and failure responses are well formed', async () => {
+  const preflight = await handleRequest(new Request('https://usage.example/v1/report', {
+    method: 'OPTIONS',
+  }), env());
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
+  assert.match(preflight.headers.get('access-control-allow-methods'), /POST/);
+
+  const healthEnv = env();
+  healthEnv.DB.firstResult = { ok: 1 };
+  const health = await handleRequest(new Request('https://usage.example/health'), healthEnv);
+  assert.equal(health.status, 200);
+  assert.equal((await health.json()).db, true);
+  assert.equal((await handleRequest(new Request('https://usage.example/health'), {})).status, 503);
+
+  const noDb = await handleRequest(post('/v1/report', reportPayload()), env({ DB: null }));
+  assert.equal(noDb.status, 503);
+
+  const badApp = await handleRequest(post('/v1/report', { ...reportPayload(), app: 'nope' }), env());
+  assert.equal(badApp.status, 400);
+
+  const tooLarge = await handleRequest(post('/v1/report', 'x'.repeat(20000)), env());
+  assert.equal(tooLarge.status, 413);
+  assert.equal(tooLarge.headers.get('access-control-allow-origin'), '*');
+
+  const getReport = await handleRequest(new Request('https://usage.example/v1/report'), env());
+  assert.equal(getReport.status, 405);
+});
+
+test('admin API is closed without a session and login checks Origin and credentials', async () => {
+  const envv = env();
+  const unauthorized = await handleRequest(new Request('https://usage.example/admin/api/overview'), envv);
+  assert.equal(unauthorized.status, 401);
+
+  const noOrigin = await handleRequest(post('/admin/api/login', {
+    username: 'admin',
+    password: 'correct horse battery staple',
+  }), envv);
+  assert.equal(noOrigin.status, 403);
+
+  const wrongOrigin = await handleRequest(post('/admin/api/login', {
+    username: 'admin',
+    password: 'correct horse battery staple',
+  }, { Origin: 'https://evil.example' }), envv);
+  assert.equal(wrongOrigin.status, 403);
+
+  const badCreds = await handleRequest(post('/admin/api/login', {
+    username: 'admin',
+    password: 'wrong',
+  }, { Origin: 'https://usage.example' }), envv);
+  assert.equal(badCreds.status, 401);
+  assert.ok(envv.DB.calls.some((call) => call.method === 'run' && /INSERT INTO auth_throttle/.test(call.sql)));
+
+  const ok = await handleRequest(post('/admin/api/login', {
+    username: 'admin',
+    password: 'correct horse battery staple',
+  }, { Origin: 'https://usage.example' }), envv);
+  assert.equal(ok.status, 200);
+  assert.match(ok.headers.get('set-cookie'), /usage_admin_session=/);
+  assert.match(ok.headers.get('set-cookie'), /HttpOnly/);
+  assert.equal(ok.headers.get('cache-control'), 'no-store');
+
+  const unconfigured = await handleRequest(post('/admin/api/login', {
+    username: 'admin',
+    password: 'x',
+  }, { Origin: 'https://usage.example' }), env({ ADMIN_PASSWORD: undefined }));
+  assert.equal(unconfigured.status, 503);
+});
+
+test('login is throttled per account+IP window', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const windowStart = Math.floor(nowSec / 900) * 900;
+  const envv = env();
+  envv.DB.firstResult = (sql) => {
+    if (/FROM auth_throttle/.test(sql)) return { window_start: windowStart, failures: 5 };
+    return null;
+  };
+  const response = await handleRequest(post('/admin/api/login', {
+    username: 'admin',
+    password: 'correct horse battery staple',
+  }, {
+    Origin: 'https://usage.example',
+    'CF-Connecting-IP': '203.0.113.10',
+  }), envv);
+  assert.equal(response.status, 429);
+  assert.ok(Number(response.headers.get('retry-after')) > 0);
+});
+
+test('logout clears the cookie and requires same-origin', async () => {
+  const envv = env();
+  const response = await handleRequest(post('/admin/api/logout', {}, {
+    Origin: 'https://usage.example',
+  }), envv);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('set-cookie'), /Max-Age=0/);
+  const cross = await handleRequest(post('/admin/api/logout', {}, {
+    Origin: 'https://evil.example',
+  }), envv);
+  assert.equal(cross.status, 403);
+});

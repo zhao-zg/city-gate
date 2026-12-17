@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'">
+  <title>登录 · 使用统计后台</title>
+  <link rel="stylesheet" href="./admin.css">
+</head>
+<body>
+  <div class="auth-shell">
+    <main class="login-card">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>使用统计后台</span></div>
+      <h1>管理员登录</h1>
+      <p class="muted">圣经 · TeHui · 书报 的使用统计</p>
+      <form id="login-form" autocomplete="off">
+        <label for="login-username">管理员账号</label>
+        <input id="login-username" name="username" type="text" autocomplete="username" required maxlength="128">
+        <label for="login-password">密码</label>
+        <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="256">
+        <button id="login-submit" class="primary" type="submit">登录</button>
+        <p id="login-error" class="form-error" role="alert" hidden></p>
+      </form>
+      <p class="login-foot">登录后查看设备、活跃、时长、版本、系统与地区分布。</p>
+    </main>
+  </div>
+  <p id="boot-error" class="boot-error" role="alert" hidden></p>
+  <script src="./login.js"></script>
+</body>
+</html>

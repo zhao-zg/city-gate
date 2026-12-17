@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'">
+  <title>使用统计后台</title>
+  <link rel="stylesheet" href="./admin.css">
+</head>
+<body>
+  <div id="loading-view" class="auth-shell">
+    <main class="login-card">
+      <p class="muted">正在验证登录状态…</p>
+    </main>
+  </div>
+
+  <div id="app-view" class="app-shell" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>使用统计后台</span></div>
+        <div class="topbar-actions">
+          <span id="session-user" class="session-user"></span>
+          <button id="logout-button" class="ghost" type="button">退出</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="dashboard">
+      <section class="filters" aria-label="筛选条件">
+        <label class="filter-field" for="filter-app">
+          <span>应用</span>
+          <select id="filter-app">
+            <option value="all">全部应用</option>
+            <option value="bible">圣经 Bible</option>
+            <option value="cx">TeHui CX</option>
+            <option value="books">书报 Books</option>
+          </select>
+        </label>
+        <label class="filter-field" for="filter-days">
+          <span>时间范围</span>
+          <select id="filter-days">
+            <option value="7">近 7 天</option>
+            <option value="14">近 14 天</option>
+            <option value="30" selected>近 30 天</option>
+            <option value="90">近 90 天</option>
+            <option value="180">近 180 天</option>
+          </select>
+        </label>
+        <div class="filter-spacer"></div>
+        <button id="refresh-button" class="primary" type="button">刷新数据</button>
+        <a id="export-link" class="ghost button-link" href="/admin/api/export?app=all&amp;days=30" download>导出 CSV</a>
+      </section>
+
+      <p id="banner" class="banner" role="alert" aria-live="assertive" hidden></p>
+      <p id="updated-at" class="updated-at" aria-live="polite" hidden></p>
+
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <h2>核心指标</h2>
+            <p class="muted" id="range-note"></p>
+          </div>
+        </div>
+        <div id="overview-cards" class="card-grid" aria-busy="true"></div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <h2>每日趋势</h2>
+            <p class="muted">活跃设备、新增设备、7 日活跃与 30 日活跃</p>
+          </div>
+          <div id="daily-legend" class="legend"></div>
+        </div>
+        <div class="panel chart-panel">
+          <div id="daily-chart" class="chart" aria-label="每日趋势图"></div>
+          <details class="details">
+            <summary>查看每日明细</summary>
+            <div class="table-wrap">
+              <table class="data-table" id="daily-table">
+                <thead>
+                  <tr>
+                    <th>日期</th>
+                    <th>活跃设备</th>
+                    <th>新增设备</th>
+                    <th>7 日活跃</th>
+                    <th>30 日活跃</th>
+                    <th>活跃设备日</th>
+                    <th>使用时长</th>
+                    <th>会话数</th>
+                  </tr>
+                </thead>
+                <tbody id="daily-table-body"></tbody>
+              </table>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <h2>留存</h2>
+            <p class="muted" id="retention-note">首次上报后次日 / 第 7 日 / 第 30 日仍活跃的设备比例</p>
+          </div>
+        </div>
+        <div id="retention-cards" class="card-grid retention-grid"></div>
+        <div class="panel">
+          <div class="table-wrap">
+            <table class="data-table" id="retention-table">
+              <thead>
+                <tr>
+                  <th>首次上报日</th>
+                  <th>设备数</th>
+                  <th>次日留存</th>
+                  <th>7 日留存</th>
+                  <th>30 日留存</th>
+                </tr>
+              </thead>
+              <tbody id="retention-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <h2>多应用对比</h2>
+            <p class="muted">同一时间范围与统计日口径</p>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="table-wrap">
+            <table class="data-table" id="compare-table">
+              <thead>
+                <tr>
+                  <th>应用</th>
+                  <th>设备数</th>
+                  <th>今日活跃</th>
+                  <th>7 日活跃</th>
+                  <th>30 日活跃</th>
+                  <th>30 日新增</th>
+                  <th>日均活跃时长</th>
+                  <th>平均会话</th>
+                  <th>会话数</th>
+                </tr>
+              </thead>
+              <tbody id="compare-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <h2>活跃时段分布</h2>
+            <p class="muted">按首次上报时间统计的新增设备分布</p>
+          </div>
+        </div>
+        <div class="two-panels">
+          <div class="panel">
+            <h3>首次上报小时（0–23 时）</h3>
+            <div id="hours-chart" class="bar-chart" role="img" aria-label="按小时的新增设备分布"></div>
+          </div>
+          <div class="panel">
+            <h3>首次上报星期</h3>
+            <div id="weekdays-chart" class="bar-chart" role="img" aria-label="按星期的设备分布"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <h2>版本、设备与地区分布</h2>
+            <p class="muted">设备维度为全部已记录设备；地区来自请求的网络出口，可能受代理或 VPN 影响；代理与原 IP 为尽力识别结果</p>
+          </div>
+        </div>
+        <div id="breakdown-grid" class="breakdown-grid"></div>
+      </section>
+
+      <footer class="footer">
+        <p>口径说明：设备数按应用内的安装 ID 去重；跨应用汇总时，同一设备在不同应用中分别计数。活跃以自然日与设备为准，时长按事件累计。地区为 Cloudflare 边缘网络推断，代理与原 IP 来自请求头/转发链识别，仅作参考。</p>
+      </footer>
+    </main>
+  </div>
+
+  <p id="boot-error" class="boot-error" role="alert" hidden></p>
+  <script src="./admin.js"></script>
+</body>
+</html>

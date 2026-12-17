@@ -1,0 +1,8 @@
+{
+  "name": "usage-stats",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/validation.test.mjs tests/network.test.mjs tests/auth.test.mjs tests/worker.test.mjs"
+  }
+}

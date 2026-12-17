@@ -1,0 +1,126 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  addDays,
+  dayKey,
+  dayRange,
+  parseOffset,
+  validateReport,
+} from '../src/validation.js';
+
+const NOW = Date.UTC(2026, 0, 10, 2, 0, 0); // 2026-01-10 10:00 in UTC+8
+const TODAY = dayKey(NOW, 8); // 2026-01-10
+const YESTERDAY = addDays(TODAY, -1);
+
+function dayTs(day, offsetHours = 8) {
+  const [year, month, date] = day.split('-').map(Number);
+  return Date.UTC(year, month - 1, date) - offsetHours * 3600000;
+}
+
+function payload(overrides = {}) {
+  return {
+    v: 1,
+    app: 'bible',
+    type: 'open',
+    install_id: '1234567890abcdef',
+    id_source: 'android_id',
+    ts: NOW,
+    app_version: '1.2.3',
+    platform: 'android',
+    data: {
+      os_name: 'Android',
+      os_version: '13',
+      device_model: 'Pixel 7',
+      device_manufacturer: 'Google',
+      webview_version: '120.0',
+      screen: { width: 1080, height: 2400, dpr: 2.625 },
+      locale: 'zh-CN',
+      language: 'zh-CN',
+      timezone: 'Asia/Shanghai',
+      network: 'wifi',
+      is_native: true,
+      is_pwa: false,
+    },
+    usage: [{ day: YESTERDAY, active_ms: 60000, session_count: 1 }],
+    ...overrides,
+  };
+}
+
+test('timezone helpers use the configured statistic day', () => {
+  assert.equal(TODAY, '2026-01-10');
+  assert.equal(dayKey(Date.UTC(2026, 0, 9, 16, 0, 0), 8), '2026-01-10');
+  assert.equal(dayKey(Date.UTC(2026, 0, 9, 15, 59, 59), 8), '2026-01-09');
+  assert.equal(addDays('2026-01-10', -1), '2026-01-09');
+  assert.deepEqual(dayRange('2026-01-01', '2026-01-03'), ['2026-01-01', '2026-01-02', '2026-01-03']);
+  assert.equal(parseOffset('8', 8), 8);
+  assert.equal(parseOffset('99', 8), 8);
+});
+
+test('valid report is normalized for D1', () => {
+  const result = validateReport(payload(), NOW, 8, TODAY);
+  assert.equal(result.ok, true);
+  assert.equal(result.value.app, 'bible');
+  assert.equal(result.value.usage.length, 1);
+  assert.equal(result.value.data.screen_width, 1080);
+  assert.equal(result.value.data.screen_height, 2400);
+  assert.equal(result.value.data.dpr, 2.625);
+  assert.equal(result.value.data.is_native, true);
+  assert.equal(result.value.platform, 'android');
+});
+
+test('timestamp usage days are accepted and normalized to the server reporting day', () => {
+  const result = validateReport(payload({
+    usage: [
+      { day_ts: dayTs(YESTERDAY), active_ms: 100, session_count: 2 },
+      { day_ts: dayTs(YESTERDAY), active_ms: 300, session_count: 1 },
+    ],
+  }), NOW, 8, TODAY);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value.usage, [{ day: YESTERDAY, active_ms: 300, session_count: 2 }]);
+});
+
+test('invalid or non-past usage timestamps are rejected', () => {
+  for (const bad of [0, -1, 1.5, '2026-01-09', dayTs(TODAY), dayTs(addDays(TODAY, 1)), null]) {
+    const result = validateReport(payload({
+      usage: [{ day_ts: bad, active_ms: 100, session_count: 1 }],
+    }), NOW, 8, TODAY);
+    assert.equal(result.ok, false, `day_ts ${bad} should be rejected`);
+  }
+  const tooOld = validateReport(payload({
+    usage: [{ day_ts: dayTs('2025-01-01'), active_ms: 100, session_count: 1 }],
+  }), NOW, 8, TODAY);
+  assert.equal(tooOld.ok, false);
+});
+
+test('invalid identifiers, app, version and usage days are rejected', () => {
+  assert.equal(validateReport(payload({ app: 'unknown' }), NOW, 8, TODAY).ok, false);
+  assert.equal(validateReport(payload({ v: 2 }), NOW, 8, TODAY).ok, false);
+  assert.equal(validateReport(payload({ install_id: 'short' }), NOW, 8, TODAY).ok, false);
+  assert.equal(validateReport(payload({ install_id: 'bad id with spaces' }), NOW, 8, TODAY).ok, false);
+  assert.equal(validateReport(payload({ id_source: 'impossible' }), NOW, 8, TODAY).ok, false);
+  assert.equal(validateReport(payload({ usage: [{ day: TODAY, active_ms: 1, session_count: 1 }] }), NOW, 8, TODAY).ok, false);
+  assert.equal(validateReport(payload({ usage: [{ day: '2025-01-01', active_ms: 1, session_count: 1 }] }), NOW, 8, TODAY).ok, false);
+  assert.equal(validateReport(payload({ usage: [{ day: YESTERDAY, active_ms: 86400001, session_count: 1 }] }), NOW, 8, TODAY).ok, false);
+  assert.equal(validateReport(payload({ usage: 'nope' }), NOW, 8, TODAY).ok, false);
+});
+
+test('duplicate usage days are merged with max semantics before storing', () => {
+  const result = validateReport(payload({
+    usage: [
+      { day: YESTERDAY, active_ms: 100, session_count: 2 },
+      { day: YESTERDAY, active_ms: 300, session_count: 1 },
+    ],
+  }), NOW, 8, TODAY);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value.usage, [{ day: YESTERDAY, active_ms: 300, session_count: 2 }]);
+});
+
+test('bad screen dimensions do not reject the report', () => {
+  const result = validateReport(payload({
+    data: { ...payload().data, screen: { width: -1, height: 'x', dpr: 100 } },
+  }), NOW, 8, TODAY);
+  assert.equal(result.ok, true);
+  assert.equal(result.value.data.screen_width, null);
+  assert.equal(result.value.data.screen_height, null);
+  assert.equal(result.value.data.dpr, null);
+});

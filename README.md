@@ -11,7 +11,7 @@ AIGC:
 
 # city-gate
 
-基于 Cloudflare for SaaS + A 记录直连优选 IP 的域名管理网关。无 Worker、零冷启动，支持多域名、多账户、地理围栏和时段控制。
+基于 Cloudflare for SaaS + A 记录直连优选 IP 的域名管理网关。网关本体无 Worker、零冷启动，支持多域名、多账户、地理围栏和时段控制。另含独立的 `usage-stats` 使用统计 Worker（D1 + 管理后台，见下文），不参与网关代理链路。
 
 ## 架构
 
@@ -25,6 +25,8 @@ AIGC:
 - CF for SaaS 免费 100 个 Custom Hostnames
 - WAF Custom Rules 实现地理围栏 + 时段控制
 - 多账户独立配置，互为容灾
+
+> 上述“零 Worker”指网关代理本身；`workers/usage-stats/` 是单独部署的统计服务，不承载域名请求。
 
 ## 项目结构
 
@@ -40,6 +42,7 @@ workers/                     # Worker 代码（保留不部署，可回退）
 ├── city-gate-2/             # 账户2 配置
 │   ├── worker.js
 │   └── wrangler.toml        # ← 账户2 配置
+├── usage-stats/             # 三端使用统计（Worker + D1 + 管理后台）
 └── cxapk/                   # APK 下载页（Pages 托管）
     └── index.html
 scripts/
@@ -59,6 +62,12 @@ docker/
 ├── entrypoint.sh            # 容器入口（cron 定时同步）
 └── docker-compose.yml       # Docker Compose 配置
 ```
+
+## 使用统计 Worker（usage-stats）
+
+- 部署位置：`workers/usage-stats`，默认提供 `https://usage.1189.dpdns.org/` 与备用 `https://usage.zhaozg.dpdns.org/` 两个上报域名，管理后台为 `https://usage.1189.dpdns.org/admin/`。客户端按 `usage_stats.endpoints` 顺序回退，配置与部署细节见 `workers/usage-stats/README.md`。
+- `.github/workflows/deploy.yml` 的 `deploy-usage-stats` job 自动查找/创建 D1 `app-usage-stats`、应用迁移并部署；需要账户 1 的 `CLOUDFLARE_API_TOKEN`。管理员 Secrets 可由 `USAGE_ADMIN_USERNAME` / `USAGE_ADMIN_PASSWORD` / `USAGE_SESSION_SECRET` 同步，或使用 `wrangler secret put` 手动设置。
+- 客户端配置、接口、数据口径与本地冒烟说明见 [workers/usage-stats/README.md](workers/usage-stats/README.md)。
 
 ## 域名组配置
 
