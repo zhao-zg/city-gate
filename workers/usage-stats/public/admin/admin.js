@@ -274,12 +274,14 @@
       els.dailyChart.appendChild(el('p', 'muted', '暂无趋势数据'));
       return;
     }
-    var width = 860;
-    var height = 300;
-    var left = 48;
-    var right = 14;
-    var top = 16;
-    var bottom = 36;
+    var containerWidth = els.dailyChart ? els.dailyChart.clientWidth : 0;
+    var width = Math.max(320, Math.min(900, Math.floor(containerWidth || 860)));
+    var compact = width < 520;
+    var height = compact ? 232 : 300;
+    var left = compact ? 38 : 48;
+    var right = compact ? 8 : 14;
+    var top = compact ? 14 : 16;
+    var bottom = compact ? 28 : 36;
     var plotWidth = width - left - right;
     var plotHeight = height - top - bottom;
 
@@ -322,7 +324,7 @@
 
     var count = series.length;
     var indices = [];
-    var maxLabels = 7;
+    var maxLabels = width < 420 ? 4 : (width < 620 ? 5 : 7);
     if (count <= maxLabels) {
       for (var all = 0; all < count; all++) indices.push(all);
     } else {
@@ -834,6 +836,18 @@
     els.filterApp.addEventListener('change', handleFilterChange);
     els.filterDays.addEventListener('change', handleFilterChange);
     els.refreshButton.addEventListener('click', loadDashboard);
+
+    var resizeTimer = null;
+    window.addEventListener('resize', function () {
+      if (!state.data || !state.data.overview) return;
+      if (resizeTimer !== null) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(function () {
+        resizeTimer = null;
+        if (state.data && state.data.overview) {
+          renderLineChart(state.data.overview.series || []);
+        }
+      }, 120);
+    });
 
     requestJson('/admin/api/me').then(function (data) {
       state.username = data.username || '';
