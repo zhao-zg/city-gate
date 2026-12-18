@@ -287,7 +287,8 @@ function renderAppList() {
         '<button class="app-action app-action--android" data-prefix="' + prefix + '" disabled>竞速中…</button>' +
       '</div>' +
       (prefix === 'bible' ? '<p class="app-note">推荐使用《电子圣经》（正版）</p>' :
-        prefix === 'sg' ? '<p class="app-note">推荐使用《唱诗歌》软件（大部分资源来自唱诗歌）</p>' : '');
+        prefix === 'sg' ? '<p class="app-note">推荐使用《唱诗歌》软件（大部分资源来自唱诗歌）</p>' :
+        prefix === 'books' ? '<p class="app-note">推荐使用《芫荽子》软件（资源来自芫荽子）</p>' : '');
     androidContainer.appendChild(androidCard);
 
     // iOS card

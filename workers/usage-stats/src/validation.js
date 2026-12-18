@@ -1,7 +1,7 @@
 // Validation and time helpers shared by the Worker and its unit tests.
 // This module intentionally has no Workers-specific imports so it can run in Node too.
 
-export const MAX_BODY_BYTES = 16384;
+export const MAX_BODY_BYTES = 131072;
 export const APPS = ['bible', 'cx', 'books'];
 export const ID_SOURCES = ['android_id', 'uuid'];
 export const PLATFORMS = ['android', 'ios', 'web'];
@@ -92,6 +92,55 @@ function normalizedScreen(value) {
   };
 }
 
+function mergeSessionLists(a, b) {
+  const byStart = new Map();
+  for (const session of [...a, ...b]) {
+    const previous = byStart.get(session.started_at);
+    if (!previous
+        || session.ended_at > previous.ended_at
+        || (session.ended_at === previous.ended_at && session.duration_ms > previous.duration_ms)) {
+      byStart.set(session.started_at, session);
+    }
+  }
+  return Array.from(byStart.values())
+    .sort((x, y) => x.started_at - y.started_at || x.ended_at - y.ended_at)
+    .slice(-MAX_SESSIONS_PER_DAY);
+}
+
+function normalizeSessions(value) {
+  if (value === undefined) return { ok: true, value: [] };
+  if (!Array.isArray(value)) return { ok: false, error: 'sessions must be an array' };
+  if (value.length > MAX_SESSIONS_PER_DAY) return { ok: false, error: 'too many sessions' };
+  const sessions = [];
+  for (const raw of value) {
+    if (!plainObject(raw)) return { ok: false, error: 'invalid session' };
+    const started = raw.started_at;
+    const ended = raw.ended_at;
+    const duration = raw.duration_ms;
+    const background = raw.background_ms === undefined ? 0 : raw.background_ms;
+    if (!Number.isSafeInteger(started) || started <= 0) {
+      return { ok: false, error: 'invalid session start' };
+    }
+    if (!Number.isSafeInteger(ended) || ended < started) {
+      return { ok: false, error: 'invalid session end' };
+    }
+    if (!Number.isSafeInteger(duration) || duration < 0 || duration > MAX_ACTIVE_MS_PER_DAY) {
+      return { ok: false, error: 'invalid session duration' };
+    }
+    if (!Number.isSafeInteger(background) || background < 0 || background > duration) {
+      return { ok: false, error: 'invalid session background' };
+    }
+    sessions.push({
+      started_at: started,
+      ended_at: ended,
+      duration_ms: duration,
+      background_ms: background,
+    });
+  }
+  sessions.sort((x, y) => x.started_at - y.started_at || x.ended_at - y.ended_at);
+  return { ok: true, value: sessions };
+}
+
 /**
  * Validate a report body and return a normalized object ready for D1 binding.
  * @param {unknown} payload Parsed JSON body.
@@ -148,13 +197,22 @@ export function validateReport(payload, nowMs, offsetHours, todayOverride) {
           || item.session_count < 0 || item.session_count > MAX_SESSIONS_PER_DAY) {
         return { ok: false, error: 'invalid session_count' };
       }
+      const sessionResult = normalizeSessions(item.sessions);
+      if (!sessionResult.ok) return { ok: false, error: sessionResult.error };
+      const sessions = sessionResult.value;
       // Duplicate day entries are merged with the same maximum semantics used by D1.
       const previous = byDay.get(day);
       if (!previous) {
-        byDay.set(day, { day, active_ms: item.active_ms, session_count: item.session_count });
+        const entry = { day, active_ms: item.active_ms, session_count: item.session_count };
+        if (sessions.length) entry.sessions = sessions;
+        byDay.set(day, entry);
       } else {
         previous.active_ms = Math.max(previous.active_ms, item.active_ms);
         previous.session_count = Math.max(previous.session_count, item.session_count);
+        if (sessions.length) {
+          const merged = mergeSessionLists(previous.sessions || [], sessions);
+          if (merged.length) previous.sessions = merged;
+        }
       }
     }
     usage.push(...Array.from(byDay.values()).sort((a, b) => (a.day < b.day ? -1 : 1)));

@@ -306,6 +306,64 @@ async function geoCount(db, app, field, fromDay, today) {
   }));
 }
 
+const SESSION_DURATION_LABELS = [
+  '<1 分钟',
+  '1–5 分钟',
+  '5–15 分钟',
+  '15–30 分钟',
+  '30–60 分钟',
+  '1 小时以上',
+];
+
+async function getSessionStats(db, app, fromDay, today) {
+  const Au = appClause(app, 'u');
+  const sessionsJson = "json_each(CASE WHEN json_valid(u.sessions_json) THEN u.sessions_json ELSE '[]' END)";
+  const totalsSql = `
+    SELECT COUNT(*) AS sessions,
+           COALESCE(SUM(CAST(json_extract(s.value, '$.duration_ms') AS INTEGER)), 0) AS total_ms,
+           COALESCE(SUM(CASE WHEN CAST(json_extract(s.value, '$.background_ms') AS INTEGER) > 0
+             THEN 1 ELSE 0 END), 0) AS background_sessions,
+           COALESCE(SUM(CAST(json_extract(s.value, '$.background_ms') AS INTEGER)), 0) AS background_ms
+    FROM daily_usage u, ${sessionsJson} s
+    WHERE u.day BETWEEN ? AND ?${Au.sql}`;
+  const bucketSql = `
+    SELECT CASE
+             WHEN CAST(json_extract(s.value, '$.duration_ms') AS INTEGER) < 60000 THEN 0
+             WHEN CAST(json_extract(s.value, '$.duration_ms') AS INTEGER) < 300000 THEN 1
+             WHEN CAST(json_extract(s.value, '$.duration_ms') AS INTEGER) < 900000 THEN 2
+             WHEN CAST(json_extract(s.value, '$.duration_ms') AS INTEGER) < 1800000 THEN 3
+             WHEN CAST(json_extract(s.value, '$.duration_ms') AS INTEGER) < 3600000 THEN 4
+             ELSE 5
+           END AS bucket,
+           COUNT(*) AS count,
+           COALESCE(SUM(CAST(json_extract(s.value, '$.duration_ms') AS INTEGER)), 0) AS total_ms
+    FROM daily_usage u, ${sessionsJson} s
+    WHERE u.day BETWEEN ? AND ?${Au.sql}
+    GROUP BY bucket
+    ORDER BY bucket`;
+  const params = [fromDay, today, ...Au.binds];
+  const [totalRows, bucketRows] = await Promise.all([
+    queryAll(db, totalsSql, params),
+    queryAll(db, bucketSql, params),
+  ]);
+  const row = totalRows[0] || {};
+  const sessions = number(row.sessions);
+  return {
+    stats: {
+      sessions,
+      total_ms: number(row.total_ms),
+      avg_ms: sessions > 0 ? Math.round(number(row.total_ms) / sessions) : 0,
+      background_sessions: number(row.background_sessions),
+      background_ms: number(row.background_ms),
+    },
+    buckets: bucketRows.map((bucket) => ({
+      label: SESSION_DURATION_LABELS[number(bucket.bucket)] || '未知',
+      count: number(bucket.count),
+      total_ms: number(bucket.total_ms),
+    })),
+  };
+}
+
 export async function getBreakdown(db, app, fromDay, today) {
   const A = appClause(app);
   const Ai = appClause(app, 'i');
@@ -341,6 +399,7 @@ export async function getBreakdown(db, app, fromDay, today) {
     versionRows, platformRows,
     osVersions, webviews, manufacturers, models, screens, locales, languages, timezones, networks, idSources,
     proxyRows, originalIps,
+    sessionStats,
     countries, regions, cities,
   ] = await Promise.all([
     groupCount(db, app, "COALESCE(NULLIF(last_version, ''), '未知')", 30),
@@ -357,6 +416,7 @@ export async function getBreakdown(db, app, fromDay, today) {
     groupCount(db, app, "COALESCE(NULLIF(id_source, ''), '未知')", 10),
     groupCount(db, app, "CASE WHEN is_proxy = 1 THEN '使用代理' WHEN is_proxy = 0 THEN '未检测到代理' ELSE '未知' END", 10),
     groupCount(db, app, "COALESCE(NULLIF(original_ip, ''), '未知')", 20),
+    getSessionStats(db, app, fromDay, today),
     geoCount(db, app, 'country', fromDay, today),
     geoCount(db, app, 'region', fromDay, today),
     geoCount(db, app, 'city', fromDay, today),
@@ -385,6 +445,8 @@ export async function getBreakdown(db, app, fromDay, today) {
     id_sources: idSources,
     proxy: proxyRows,
     original_ips: originalIps,
+    session_stats: sessionStats.stats,
+    session_durations: sessionStats.buckets,
     countries,
     regions,
     cities,

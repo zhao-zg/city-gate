@@ -124,3 +124,60 @@ test('bad screen dimensions do not reject the report', () => {
   assert.equal(result.value.data.screen_height, null);
   assert.equal(result.value.data.dpr, null);
 });
+
+test('per-session usage durations are validated and sorted', () => {
+  const start = dayTs(YESTERDAY) + 10 * 3600000;
+  const result = validateReport(payload({
+    usage: [{
+      day: YESTERDAY,
+      active_ms: 300000,
+      session_count: 2,
+      sessions: [
+        {
+          started_at: start + 200000,
+          ended_at: start + 320000,
+          duration_ms: 120000,
+          background_ms: 30000,
+        },
+        {
+          started_at: start,
+          ended_at: start + 100000,
+          duration_ms: 100000,
+        },
+      ],
+    }],
+  }), NOW, 8, TODAY);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value.usage[0].sessions, [
+    { started_at: start, ended_at: start + 100000, duration_ms: 100000, background_ms: 0 },
+    { started_at: start + 200000, ended_at: start + 320000, duration_ms: 120000, background_ms: 30000 },
+  ]);
+});
+
+test('malformed session entries are rejected', () => {
+  const start = dayTs(YESTERDAY) + 10 * 3600000;
+  const valid = {
+    started_at: start,
+    ended_at: start + 60000,
+    duration_ms: 60000,
+    background_ms: 0,
+  };
+  const cases = [
+    'not-an-array',
+    ['not-an-object'],
+    [{ ...valid, started_at: 0 }],
+    [{ ...valid, started_at: 1.5 }],
+    [{ ...valid, ended_at: start - 1 }],
+    [{ ...valid, duration_ms: -1 }],
+    [{ ...valid, duration_ms: 86400001 }],
+    [{ ...valid, background_ms: 60001 }],
+    [{ ...valid, background_ms: -1 }],
+    new Array(1001).fill(valid),
+  ];
+  for (const sessions of cases) {
+    const result = validateReport(payload({
+      usage: [{ day: YESTERDAY, active_ms: 60000, session_count: 1, sessions }],
+    }), NOW, 8, TODAY);
+    assert.equal(result.ok, false, JSON.stringify(sessions).slice(0, 80));
+  }
+});

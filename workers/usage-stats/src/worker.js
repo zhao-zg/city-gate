@@ -94,14 +94,18 @@ ON CONFLICT(app, day, install_id) DO UPDATE SET
 
 const USAGE_UPSERT = `
 INSERT INTO daily_usage (
-  app, day, install_id, version, platform, first_report_at, last_report_at, active_ms, session_count
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  app, day, install_id, version, platform, first_report_at, last_report_at, active_ms, session_count, sessions_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(app, day, install_id) DO UPDATE SET
   last_report_at = excluded.last_report_at,
   version = COALESCE(NULLIF(excluded.version, ''), daily_usage.version),
   platform = COALESCE(NULLIF(excluded.platform, ''), daily_usage.platform),
   active_ms = MAX(daily_usage.active_ms, excluded.active_ms),
-  session_count = MAX(daily_usage.session_count, excluded.session_count)
+  session_count = MAX(daily_usage.session_count, excluded.session_count),
+  sessions_json = CASE
+    WHEN excluded.sessions_json <> '[]' THEN excluded.sessions_json
+    ELSE daily_usage.sessions_json
+  END
 `;
 
 function json(data, status = 200, extraHeaders = {}) {
@@ -227,6 +231,7 @@ async function handleReport(request, env) {
       now,
       usage.active_ms,
       usage.session_count,
+      JSON.stringify(usage.sessions || []),
     ));
   }
 

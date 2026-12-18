@@ -552,6 +552,12 @@
   function breakdownSections() {
     return [
       {
+        key: 'session_durations',
+        title: '单次使用时长分布',
+        note: '前台使用 + 后台朗读',
+        wide: true
+      },
+      {
         key: 'versions_all',
         title: '版本结构（全部设备）',
         note: '最近一次上报的版本'

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleRequest } from '../src/worker.js';
-import { addDays, dayKey } from '../src/validation.js';
+import { MAX_BODY_BYTES, addDays, dayKey } from '../src/validation.js';
 
 class FakeStatement {
   constructor(db, sql) {
@@ -61,6 +61,7 @@ function reportPayload() {
   const today = dayKey(Date.now(), 0);
   const yesterday = addDays(today, -1);
   const [year, month, date] = yesterday.split('-').map(Number);
+  const sessionStart = Date.UTC(year, month - 1, date, 2, 0, 0);
   return {
     v: 1,
     app: 'bible',
@@ -84,7 +85,17 @@ function reportPayload() {
       is_native: true,
       is_pwa: false,
     },
-    usage: [{ day_ts: Date.UTC(year, month - 1, date), active_ms: 60000, session_count: 1 }],
+    usage: [{
+      day_ts: Date.UTC(year, month - 1, date),
+      active_ms: 60000,
+      session_count: 1,
+      sessions: [{
+        started_at: sessionStart,
+        ended_at: sessionStart + 60000,
+        duration_ms: 60000,
+        background_ms: 15000,
+      }],
+    }],
   };
 }
 
@@ -123,6 +134,15 @@ test('report endpoint validates, writes an idempotent batch and has CORS', async
   assert.equal(args[29], '198.51.100.7'); // connection IP
   assert.equal(args[30], '198.51.100.7'); // original IP equals direct connection
   assert.equal(args[31], 0); // no proxy signal
+  assert.equal(envv.DB.batchCalls[0][2].args[9],
+    JSON.stringify(reportPayload().usage[0].sessions));
+});
+
+test('report bodies above the old 16 KiB limit are accepted', async () => {
+  const envv = env();
+  const padded = JSON.stringify(reportPayload()) + ' '.repeat(20000);
+  const response = await handleRequest(post('/v1/report', padded), envv);
+  assert.equal(response.status, 200);
 });
 
 test('proxy forwarding headers supply the original IP', async () => {
@@ -159,7 +179,7 @@ test('report preflight/health and failure responses are well formed', async () =
   const badApp = await handleRequest(post('/v1/report', { ...reportPayload(), app: 'nope' }), env());
   assert.equal(badApp.status, 400);
 
-  const tooLarge = await handleRequest(post('/v1/report', 'x'.repeat(20000)), env());
+  const tooLarge = await handleRequest(post('/v1/report', 'x'.repeat(MAX_BODY_BYTES + 1)), env());
   assert.equal(tooLarge.status, 413);
   assert.equal(tooLarge.headers.get('access-control-allow-origin'), '*');
 
