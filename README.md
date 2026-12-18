@@ -42,7 +42,7 @@ workers/                     # Worker 代码（保留不部署，可回退）
 ├── city-gate-2/             # 账户2 配置
 │   ├── worker.js
 │   └── wrangler.toml        # ← 账户2 配置
-├── usage-stats/             # 三端使用统计（Worker + D1 + 管理后台）
+├── usage-stats/             # 四端使用统计（Worker + D1 + 管理后台）
 └── cxapk/                   # APK 下载页（Pages 托管）
     └── index.html
 scripts/

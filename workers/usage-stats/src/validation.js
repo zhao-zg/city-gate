@@ -2,7 +2,7 @@
 // This module intentionally has no Workers-specific imports so it can run in Node too.
 
 export const MAX_BODY_BYTES = 131072;
-export const APPS = ['bible', 'cx', 'books'];
+export const APPS = ['bible', 'cx', 'books', 'sg'];
 export const ID_SOURCES = ['android_id', 'uuid'];
 export const PLATFORMS = ['android', 'ios', 'web'];
 export const MAX_USAGE_DAYS = 60;

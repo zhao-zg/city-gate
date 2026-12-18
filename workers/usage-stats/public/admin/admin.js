@@ -5,9 +5,10 @@
     all: '全部应用',
     bible: '圣经 Bible',
     cx: 'TeHui CX',
-    books: '书报 Books'
+    books: '书报 Books',
+    sg: '诗歌 Hymn'
   };
-  var APP_SHORT = { bible: '圣经', cx: 'TeHui', books: '书报' };
+  var APP_SHORT = { bible: '圣经', cx: 'TeHui', books: '书报', sg: '诗歌' };
   var PLATFORM_LABELS = { android: 'Android App', pwa: 'PWA', web: 'Web' };
   var ID_SOURCE_LABELS = { android_id: 'Android ID', uuid: '本地 UUID' };
   var WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];

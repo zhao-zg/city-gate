@@ -104,6 +104,12 @@ test('invalid identifiers, app, version and usage days are rejected', () => {
   assert.equal(validateReport(payload({ usage: 'nope' }), NOW, 8, TODAY).ok, false);
 });
 
+test('sg is an accepted app', () => {
+  const result = validateReport(payload({ app: 'sg' }), NOW, 8, TODAY);
+  assert.equal(result.ok, true);
+  assert.equal(result.value.app, 'sg');
+});
+
 test('duplicate usage days are merged with max semantics before storing', () => {
   const result = validateReport(payload({
     usage: [

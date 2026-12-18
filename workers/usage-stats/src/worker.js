@@ -1,4 +1,4 @@
-// Cloudflare Worker: anonymous usage ingest for bible / cx / books + admin analytics.
+// Cloudflare Worker: anonymous usage ingest for bible / cx / books / sg + admin analytics.
 // Bindings: DB (D1). Secrets: ADMIN_USERNAME, ADMIN_PASSWORD, SESSION_SECRET.
 // Var: REPORT_TZ_OFFSET (whole hours, default 8).
 
