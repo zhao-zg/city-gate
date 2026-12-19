@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleRequest } from '../src/worker.js';
 import { MAX_BODY_BYTES, addDays, dayKey } from '../src/validation.js';
+import { SESSION_COOKIE, createSessionToken } from '../src/auth.js';
 
 class FakeStatement {
   constructor(db, sql) {
@@ -257,4 +258,50 @@ test('logout clears the cookie and requires same-origin', async () => {
     Origin: 'https://evil.example',
   }), envv);
   assert.equal(cross.status, 403);
+});
+
+test('admin overview is cached in the Cloudflare cache and refresh bypasses it', async () => {
+  const envv = env();
+  const token = await createSessionToken('admin', envv.SESSION_SECRET);
+  const store = new Map();
+  globalThis.caches = {
+    default: {
+      async match(request) {
+        const hit = store.get(request.url);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(request, response) {
+        store.set(request.url, response.clone());
+      },
+    },
+  };
+
+  try {
+    const request = (extra = '') => new Request(
+      `https://usage.example/admin/api/overview?app=all&days=7${extra}`,
+      { headers: { cookie: `${SESSION_COOKIE}=${token}` } },
+    );
+
+    const first = await handleRequest(request(), envv);
+    assert.equal(first.status, 200);
+    assert.equal(first.headers.get('x-usage-cache'), 'MISS');
+    assert.equal(first.headers.get('cache-control'), 'no-store');
+    assert.equal(store.size, 1);
+    const callsAfterFirst = envv.DB.calls.length;
+    assert.ok(callsAfterFirst > 0);
+
+    const second = await handleRequest(request(), envv);
+    assert.equal(second.status, 200);
+    assert.equal(second.headers.get('x-usage-cache'), 'HIT');
+    assert.equal(second.headers.get('cache-control'), 'no-store');
+    assert.equal(envv.DB.calls.length, callsAfterFirst);
+
+    const refreshed = await handleRequest(request('&refresh=1'), envv);
+    assert.equal(refreshed.status, 200);
+    assert.equal(refreshed.headers.get('x-usage-cache'), 'MISS');
+    assert.ok(envv.DB.calls.length > callsAfterFirst);
+    assert.equal(store.size, 1);
+  } finally {
+    delete globalThis.caches;
+  }
 });

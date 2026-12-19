@@ -33,102 +33,194 @@ function nullableRate(numerator, denominator) {
   return denominator > 0 ? numerator / denominator : null;
 }
 
+const SUMMARY_KEYS = [
+  'total_devices',
+  'today_active',
+  'active_7d',
+  'active_30d',
+  'new_today',
+  'new_7d',
+  'new_30d',
+  'total_active_ms',
+  'total_sessions',
+  'active_device_days',
+];
+
+function emptySummary() {
+  const summary = {};
+  for (const key of SUMMARY_KEYS) summary[key] = 0;
+  return summary;
+}
+
+function aggregateSummaries(summaries, app) {
+  if (app && app !== 'all') return { ...emptySummary(), ...(summaries[app] || {}) };
+  const combined = emptySummary();
+  for (const name of APPS) {
+    const summary = summaries[name] || emptySummary();
+    for (const key of SUMMARY_KEYS) combined[key] += summary[key];
+  }
+  return combined;
+}
+
+function withDerivedSummary(summary) {
+  return {
+    ...summary,
+    avg_daily_active_ms: summary.active_device_days > 0
+      ? Math.round(summary.total_active_ms / summary.active_device_days) : 0,
+    avg_session_ms: summary.total_sessions > 0
+      ? Math.round(summary.total_active_ms / summary.total_sessions) : 0,
+  };
+}
+
+function compareLabel(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function rollingActiveCounts(activeByDay, days, windowSize) {
+  if (!days.length) return [];
+  const frequencies = new Map();
+  let distinct = 0;
+  const addDay = (day) => {
+    const ids = activeByDay.get(day);
+    if (!ids) return;
+    for (const id of ids) {
+      const count = frequencies.get(id) || 0;
+      if (count === 0) distinct += 1;
+      frequencies.set(id, count + 1);
+    }
+  };
+  const removeDay = (day) => {
+    const ids = activeByDay.get(day);
+    if (!ids) return;
+    for (const id of ids) {
+      const count = frequencies.get(id) || 0;
+      if (count <= 1) {
+        frequencies.delete(id);
+        distinct -= 1;
+      } else {
+        frequencies.set(id, count - 1);
+      }
+    }
+  };
+  const start = addDays(days[0], -(windowSize - 1));
+  for (let index = 0; index < windowSize - 1; index += 1) addDay(addDays(start, index));
+  const counts = [];
+  for (const day of days) {
+    addDay(day);
+    counts.push(distinct);
+    removeDay(addDays(day, -(windowSize - 1)));
+  }
+  return counts;
+}
+
 export async function getSeries(db, app, fromDay, today) {
   const A = appClause(app);
+  const days = dayRange(fromDay, today);
+  if (!days.length) return [];
+  const historyStart = addDays(fromDay, -29);
   const activeSql = `
-    SELECT day,
-           COUNT(DISTINCT ${ACTIVE_ID_EXPR}) AS active,
-           COALESCE(SUM(active_ms), 0) AS active_ms,
-           COALESCE(SUM(session_count), 0) AS sessions,
-           COALESCE(SUM(CASE WHEN active_ms > 0 THEN 1 ELSE 0 END), 0) AS active_days
+    SELECT day, app, install_id, active_ms, session_count
     FROM daily_usage
     WHERE day BETWEEN ? AND ?${A.sql}
-    GROUP BY day`;
+    ORDER BY day`;
   const newSql = `
     SELECT first_day AS day, COUNT(*) AS new
     FROM installations
     WHERE first_day BETWEEN ? AND ?${A.sql}
     GROUP BY first_day`;
-  const U = appClause(app, 'u');
-  const rollingSql = `
-    WITH RECURSIVE dates(day) AS (
-      SELECT ?
-      UNION ALL
-      SELECT date(day, '+1 day') FROM dates WHERE day < ?
-    )
-    SELECT d.day AS day,
-           (SELECT COUNT(DISTINCT u.app || ':' || u.install_id)
-              FROM daily_usage u
-              WHERE u.day BETWEEN date(d.day, '-6 day') AND d.day${U.sql}) AS wau,
-           (SELECT COUNT(DISTINCT u.app || ':' || u.install_id)
-              FROM daily_usage u
-              WHERE u.day BETWEEN date(d.day, '-29 day') AND d.day${U.sql}) AS mau
-    FROM dates d
-    WHERE d.day >= ?
-    ORDER BY d.day`;
 
-  const [activeRows, newRows, rollingRows] = await Promise.all([
-    queryAll(db, activeSql, [fromDay, today, ...A.binds]),
+  const [activeRows, newRows] = await Promise.all([
+    queryAll(db, activeSql, [historyStart, today, ...A.binds]),
     queryAll(db, newSql, [fromDay, today, ...A.binds]),
-    queryAll(db, rollingSql, [addDays(fromDay, -29), today, ...U.binds, ...U.binds, fromDay]),
   ]);
 
-  const activeByDay = new Map(activeRows.map((row) => [row.day, row]));
+  const activeByDay = new Map();
+  const sumsByDay = new Map();
+  for (const row of activeRows) {
+    let ids = activeByDay.get(row.day);
+    if (!ids) {
+      ids = new Set();
+      activeByDay.set(row.day, ids);
+    }
+    ids.add(`${row.app}:${row.install_id}`);
+    if (row.day < fromDay) continue;
+    let sums = sumsByDay.get(row.day);
+    if (!sums) {
+      sums = { active_ms: 0, sessions: 0, active_days: 0 };
+      sumsByDay.set(row.day, sums);
+    }
+    const activeMs = number(row.active_ms);
+    sums.active_ms += activeMs;
+    sums.sessions += number(row.session_count);
+    if (activeMs > 0) sums.active_days += 1;
+  }
   const newByDay = new Map(newRows.map((row) => [row.day, row]));
-  const rollingByDay = new Map(rollingRows.map((row) => [row.day, row]));
+  const wau = rollingActiveCounts(activeByDay, days, 7);
+  const mau = rollingActiveCounts(activeByDay, days, 30);
 
-  return dayRange(fromDay, today).map((day) => {
-    const active = activeByDay.get(day) || {};
+  return days.map((day, index) => {
+    const sums = sumsByDay.get(day) || { active_ms: 0, sessions: 0, active_days: 0 };
     const created = newByDay.get(day) || {};
-    const rolling = rollingByDay.get(day) || {};
     return {
       day,
-      active: number(active.active),
+      active: activeByDay.has(day) ? activeByDay.get(day).size : 0,
       new: number(created.new),
-      wau: number(rolling.wau),
-      mau: number(rolling.mau),
-      active_ms: number(active.active_ms),
-      sessions: number(active.sessions),
-      active_days: number(active.active_days),
+      wau: wau[index],
+      mau: mau[index],
+      active_ms: sums.active_ms,
+      sessions: sums.sessions,
+      active_days: sums.active_days,
     };
   });
 }
 
-export async function getSummaryStat(db, app, fromDay, today) {
-  const A = appClause(app);
-  const parts = [];
-  const binds = [];
-  const add = (alias, body, params) => {
-    parts.push(`(${body}${A.sql}) AS ${alias}`);
-    binds.push(...params, ...A.binds);
-  };
-
-  add('total_devices', 'SELECT COUNT(*) FROM installations WHERE 1=1', []);
-  add('today_active', `SELECT COUNT(DISTINCT ${ACTIVE_ID_EXPR}) FROM daily_usage WHERE day = ?`, [today]);
-  add('active_7d', `SELECT COUNT(DISTINCT ${ACTIVE_ID_EXPR}) FROM daily_usage WHERE day BETWEEN ? AND ?`,
-    [addDays(today, -6), today]);
-  add('active_30d', `SELECT COUNT(DISTINCT ${ACTIVE_ID_EXPR}) FROM daily_usage WHERE day BETWEEN ? AND ?`,
-    [addDays(today, -29), today]);
-  add('new_today', 'SELECT COUNT(*) FROM installations WHERE first_day = ?', [today]);
-  add('new_7d', 'SELECT COUNT(*) FROM installations WHERE first_day BETWEEN ? AND ?',
-    [addDays(today, -6), today]);
-  add('new_30d', 'SELECT COUNT(*) FROM installations WHERE first_day BETWEEN ? AND ?',
-    [addDays(today, -29), today]);
-  add('total_active_ms', 'SELECT COALESCE(SUM(active_ms), 0) FROM daily_usage WHERE day BETWEEN ? AND ?',
-    [fromDay, today]);
-  add('total_sessions', 'SELECT COALESCE(SUM(session_count), 0) FROM daily_usage WHERE day BETWEEN ? AND ?',
-    [fromDay, today]);
-  add('active_device_days', 'SELECT COALESCE(SUM(CASE WHEN active_ms > 0 THEN 1 ELSE 0 END), 0) FROM daily_usage WHERE day BETWEEN ? AND ?',
-    [fromDay, today]);
-
-  const result = await queryAll(db, `SELECT ${parts.join(', ')}`, binds);
-  const row = result[0] || {};
-  const summary = {};
-  for (const key of ['total_devices', 'today_active', 'active_7d', 'active_30d', 'new_today',
-    'new_7d', 'new_30d', 'total_active_ms', 'total_sessions', 'active_device_days']) {
-    summary[key] = number(row[key]);
+export async function getAppSummaries(db, fromDay, today) {
+  const sevenStart = addDays(today, -6);
+  const thirtyStart = addDays(today, -29);
+  const activeStart = fromDay < thirtyStart ? fromDay : thirtyStart;
+  const [installRows, activeRows] = await Promise.all([
+    queryAll(db, `
+      SELECT app,
+             COUNT(*) AS total_devices,
+             COALESCE(SUM(CASE WHEN first_day = ? THEN 1 ELSE 0 END), 0) AS new_today,
+             COALESCE(SUM(CASE WHEN first_day BETWEEN ? AND ? THEN 1 ELSE 0 END), 0) AS new_7d,
+             COALESCE(SUM(CASE WHEN first_day BETWEEN ? AND ? THEN 1 ELSE 0 END), 0) AS new_30d
+      FROM installations
+      GROUP BY app`, [today, sevenStart, today, thirtyStart, today]),
+    queryAll(db, `
+      SELECT app,
+             COUNT(DISTINCT CASE WHEN day = ? THEN ${ACTIVE_ID_EXPR} END) AS today_active,
+             COUNT(DISTINCT CASE WHEN day BETWEEN ? AND ? THEN ${ACTIVE_ID_EXPR} END) AS active_7d,
+             COUNT(DISTINCT CASE WHEN day BETWEEN ? AND ? THEN ${ACTIVE_ID_EXPR} END) AS active_30d,
+             COALESCE(SUM(CASE WHEN day BETWEEN ? AND ? THEN active_ms ELSE 0 END), 0) AS total_active_ms,
+             COALESCE(SUM(CASE WHEN day BETWEEN ? AND ? THEN session_count ELSE 0 END), 0) AS total_sessions,
+             COALESCE(SUM(CASE WHEN day BETWEEN ? AND ? AND active_ms > 0 THEN 1 ELSE 0 END), 0) AS active_device_days
+      FROM daily_usage
+      WHERE day BETWEEN ? AND ?
+      GROUP BY app`,
+    [today, sevenStart, today, thirtyStart, today, fromDay, today, fromDay, today, fromDay, today, activeStart, today]),
+  ]);
+  const summaries = {};
+  for (const app of APPS) summaries[app] = emptySummary();
+  for (const row of installRows) {
+    const summary = summaries[row.app];
+    if (!summary) continue;
+    for (const key of ['total_devices', 'new_today', 'new_7d', 'new_30d']) {
+      summary[key] = number(row[key]);
+    }
   }
-  return summary;
+  for (const row of activeRows) {
+    const summary = summaries[row.app];
+    if (!summary) continue;
+    for (const key of ['today_active', 'active_7d', 'active_30d', 'total_active_ms', 'total_sessions', 'active_device_days']) {
+      summary[key] = number(row[key]);
+    }
+  }
+  return summaries;
+}
+
+export async function getSummaryStat(db, app, fromDay, today) {
+  return aggregateSummaries(await getAppSummaries(db, fromDay, today), app);
 }
 
 async function getLastReport(db, app) {
@@ -242,26 +334,12 @@ export async function getTimeDistribution(db, app, fromDay, today, offsetHours) 
   };
 }
 
-export async function getCompare(db, fromDay, today) {
-  const summaries = await Promise.all(APPS.map((app) => getSummaryStat(db, app, fromDay, today)));
-  return APPS.map((app, index) => {
-    const s = summaries[index];
-    return {
-      app,
-      total_devices: s.total_devices,
-      today_active: s.today_active,
-      active_7d: s.active_7d,
-      active_30d: s.active_30d,
-      new_today: s.new_today,
-      new_7d: s.new_7d,
-      new_30d: s.new_30d,
-      total_active_ms: s.total_active_ms,
-      total_sessions: s.total_sessions,
-      active_device_days: s.active_device_days,
-      avg_daily_active_ms: s.active_device_days > 0 ? Math.round(s.total_active_ms / s.active_device_days) : 0,
-      avg_session_ms: s.total_sessions > 0 ? Math.round(s.total_active_ms / s.total_sessions) : 0,
-    };
-  });
+export async function getCompare(db, fromDay, today, appSummaries = null) {
+  const summaries = appSummaries || await getAppSummaries(db, fromDay, today);
+  return APPS.map((app) => ({
+    app,
+    ...withDerivedSummary(aggregateSummaries(summaries, app)),
+  }));
 }
 
 async function groupCount(db, app, expression, limit = 20) {
@@ -364,108 +442,247 @@ async function getSessionStats(db, app, fromDay, today) {
   };
 }
 
+function labelOrUnknown(value) {
+  if (value === null || value === undefined) return '未知';
+  const text = String(value);
+  return text === '' ? '未知' : text;
+}
+
+function osLabel(row) {
+  const text = `${row.os_name || ''} ${row.os_version || ''}`.trim();
+  return text || '未知';
+}
+
+function screenLabel(row) {
+  if (row.screen_width === null || row.screen_width === undefined
+    || row.screen_height === null || row.screen_height === undefined) {
+    return '未知';
+  }
+  return `${row.screen_width}×${row.screen_height}`;
+}
+
+function platformLabel(row) {
+  if (Number(row.is_native) === 1) return 'android';
+  if (Number(row.is_pwa) === 1) return 'pwa';
+  return 'web';
+}
+
+function proxyLabel(value) {
+  if (value === null || value === undefined || value === '') return '未知';
+  const numeric = Number(value);
+  if (numeric === 1) return '使用代理';
+  if (numeric === 0) return '未检测到代理';
+  return '未知';
+}
+
+function durationBucket(durationMs) {
+  if (durationMs < 60000) return 0;
+  if (durationMs < 300000) return 1;
+  if (durationMs < 900000) return 2;
+  if (durationMs < 1800000) return 3;
+  if (durationMs < 3600000) return 4;
+  return 5;
+}
+
+function incrementMap(map, label, delta = 1) {
+  map.set(label, (map.get(label) || 0) + delta);
+}
+
+function sortedCounts(map, limit) {
+  return Array.from(map, ([label, count]) => ({ label, count }))
+    .sort((a, b) => b.count - a.count || compareLabel(a.label, b.label))
+    .slice(0, limit);
+}
+
+function sortedGeoCounts(allMap, activeMap, limit) {
+  return Array.from(allMap, ([label, count]) => ({
+    label,
+    count,
+    active: activeMap.get(label) || 0,
+  }))
+    .sort((a, b) => b.count - a.count || compareLabel(a.label, b.label))
+    .slice(0, limit);
+}
+
 export async function getBreakdown(db, app, fromDay, today) {
   const A = appClause(app);
-  const Ai = appClause(app, 'i');
-  const activeVersionSql = `
-    SELECT COALESCE(NULLIF(version, ''), '未知') AS version,
-           COALESCE(NULLIF(platform, ''), '未知') AS platform,
-           COUNT(DISTINCT ${ACTIVE_ID_EXPR}) AS active
-    FROM daily_usage
-    WHERE day BETWEEN ? AND ?${A.sql}
-    GROUP BY version, platform
-    ORDER BY active DESC
-    LIMIT 30`;
-  const activePlatformSql = `
-    SELECT CASE WHEN i.is_native = 1 THEN 'android' WHEN i.is_pwa = 1 THEN 'pwa' ELSE 'web' END AS label,
-           COUNT(*) AS count
-    FROM installations i
-    WHERE EXISTS (
-      SELECT 1 FROM daily_usage u
-      WHERE u.app = i.app AND u.install_id = i.install_id AND u.day BETWEEN ? AND ?${A.sql}
-    )${Ai.sql}
-    GROUP BY label
-    ORDER BY count DESC`;
-  const activeVersion = queryAll(db, activeVersionSql, [fromDay, today, ...A.binds]);
-  const activePlatforms = queryAll(db, activePlatformSql,
-    [fromDay, today, ...A.binds, ...Ai.binds]);
-
-  const osExpr = `CASE WHEN TRIM(COALESCE(os_name, '') || ' ' || COALESCE(os_version, '')) = ''
-      THEN '未知' ELSE TRIM(COALESCE(os_name, '') || ' ' || COALESCE(os_version, '')) END`;
-  const screenExpr = `CASE WHEN screen_width IS NULL OR screen_height IS NULL THEN '未知'
-      ELSE screen_width || '×' || screen_height END`;
-
-  const [
-    versionRows, platformRows,
-    osVersions, webviews, manufacturers, models, screens, locales, languages, timezones, networks, idSources,
-    proxyRows, originalIps,
-    sessionStats,
-    countries, regions, cities,
-  ] = await Promise.all([
-    groupCount(db, app, "COALESCE(NULLIF(last_version, ''), '未知')", 30),
-    groupCount(db, app, "CASE WHEN is_native = 1 THEN 'android' WHEN is_pwa = 1 THEN 'pwa' ELSE 'web' END", 10),
-    groupCount(db, app, osExpr, 20),
-    groupCount(db, app, "COALESCE(NULLIF(webview_version, ''), '未知')", 20),
-    groupCount(db, app, "COALESCE(NULLIF(device_manufacturer, ''), '未知')", 20),
-    groupCount(db, app, "COALESCE(NULLIF(device_model, ''), '未知')", 20),
-    groupCount(db, app, screenExpr, 20),
-    groupCount(db, app, "COALESCE(NULLIF(locale, ''), '未知')", 20),
-    groupCount(db, app, "COALESCE(NULLIF(language, ''), '未知')", 20),
-    groupCount(db, app, "COALESCE(NULLIF(timezone, ''), '未知')", 20),
-    groupCount(db, app, "COALESCE(NULLIF(network, ''), '未知')", 20),
-    groupCount(db, app, "COALESCE(NULLIF(id_source, ''), '未知')", 10),
-    groupCount(db, app, "CASE WHEN is_proxy = 1 THEN '使用代理' WHEN is_proxy = 0 THEN '未检测到代理' ELSE '未知' END", 10),
-    groupCount(db, app, "COALESCE(NULLIF(original_ip, ''), '未知')", 20),
-    getSessionStats(db, app, fromDay, today),
-    geoCount(db, app, 'country', fromDay, today),
-    geoCount(db, app, 'region', fromDay, today),
-    geoCount(db, app, 'city', fromDay, today),
+  const [installRows, dailyRows] = await Promise.all([
+    queryAll(db, `
+      SELECT app, install_id, last_version, is_native, is_pwa, os_name, os_version,
+             webview_version, device_manufacturer, device_model, screen_width, screen_height,
+             locale, language, timezone, network, id_source, is_proxy, original_ip,
+             country, region, city
+      FROM installations
+      WHERE 1=1${A.sql}`, A.binds),
+    queryAll(db, `
+      SELECT app, install_id, version, platform, sessions_json
+      FROM daily_usage
+      WHERE day BETWEEN ? AND ?${A.sql}`, [fromDay, today, ...A.binds]),
   ]);
 
-  const [versionActiveRows, activePlatformRows] = await Promise.all([activeVersion, activePlatforms]);
+  const versionAll = new Map();
+  const platformAll = new Map();
+  const osVersions = new Map();
+  const webviewVersions = new Map();
+  const manufacturers = new Map();
+  const models = new Map();
+  const screens = new Map();
+  const locales = new Map();
+  const languages = new Map();
+  const timezones = new Map();
+  const networks = new Map();
+  const idSources = new Map();
+  const proxy = new Map();
+  const originalIps = new Map();
+  const countries = new Map();
+  const regions = new Map();
+  const cities = new Map();
+  const activeCountries = new Map();
+  const activeRegions = new Map();
+  const activeCities = new Map();
+  const activePlatforms = new Map();
+  const activeIds = new Set();
+  const activeVersions = new Map();
+
+  for (const row of dailyRows) {
+    const id = `${row.app}:${row.install_id}`;
+    activeIds.add(id);
+    const version = labelOrUnknown(row.version);
+    const platform = labelOrUnknown(row.platform);
+    const key = `${version}\u0000${platform}`;
+    let entry = activeVersions.get(key);
+    if (!entry) {
+      entry = { version, platform, ids: new Set() };
+      activeVersions.set(key, entry);
+    }
+    entry.ids.add(id);
+  }
+
+  const sessionTotals = { sessions: 0, total_ms: 0, background_sessions: 0, background_ms: 0 };
+  const bucketCounts = [0, 0, 0, 0, 0, 0];
+  const bucketTotals = [0, 0, 0, 0, 0, 0];
+  for (const row of dailyRows) {
+    if (!row.sessions_json) continue;
+    let sessions;
+    try {
+      sessions = JSON.parse(row.sessions_json);
+    } catch {
+      sessions = null;
+    }
+    if (!Array.isArray(sessions)) continue;
+    for (const session of sessions) {
+      if (!session || typeof session !== 'object') continue;
+      const duration = number(session.duration_ms);
+      const background = number(session.background_ms);
+      sessionTotals.sessions += 1;
+      sessionTotals.total_ms += duration;
+      if (background > 0) {
+        sessionTotals.background_sessions += 1;
+        sessionTotals.background_ms += background;
+      }
+      const bucket = durationBucket(duration);
+      bucketCounts[bucket] += 1;
+      bucketTotals[bucket] += duration;
+    }
+  }
+
+  for (const row of installRows) {
+    const active = activeIds.has(`${row.app}:${row.install_id}`);
+    const platform = platformLabel(row);
+    incrementMap(platformAll, platform);
+    if (active) incrementMap(activePlatforms, platform);
+    incrementMap(versionAll, labelOrUnknown(row.last_version));
+    incrementMap(osVersions, osLabel(row));
+    incrementMap(webviewVersions, labelOrUnknown(row.webview_version));
+    incrementMap(manufacturers, labelOrUnknown(row.device_manufacturer));
+    incrementMap(models, labelOrUnknown(row.device_model));
+    incrementMap(screens, screenLabel(row));
+    incrementMap(locales, labelOrUnknown(row.locale));
+    incrementMap(languages, labelOrUnknown(row.language));
+    incrementMap(timezones, labelOrUnknown(row.timezone));
+    incrementMap(networks, labelOrUnknown(row.network));
+    incrementMap(idSources, labelOrUnknown(row.id_source));
+    incrementMap(proxy, proxyLabel(row.is_proxy));
+    incrementMap(originalIps, labelOrUnknown(row.original_ip));
+
+    const country = labelOrUnknown(row.country);
+    incrementMap(countries, country);
+    if (active) incrementMap(activeCountries, country);
+    const region = labelOrUnknown(row.region);
+    incrementMap(regions, region);
+    if (active) incrementMap(activeRegions, region);
+    const city = labelOrUnknown(row.city);
+    incrementMap(cities, city);
+    if (active) incrementMap(activeCities, city);
+  }
+
+  const versionActiveRows = Array.from(activeVersions.values(), (entry) => ({
+    version: entry.version,
+    platform: entry.platform,
+    active: entry.ids.size,
+  }))
+    .sort((a, b) => b.active - a.active
+      || compareLabel(a.version, b.version)
+      || compareLabel(a.platform, b.platform))
+    .slice(0, 30);
+  const sessionStats = {
+    stats: {
+      sessions: sessionTotals.sessions,
+      total_ms: sessionTotals.total_ms,
+      avg_ms: sessionTotals.sessions > 0
+        ? Math.round(sessionTotals.total_ms / sessionTotals.sessions) : 0,
+      background_sessions: sessionTotals.background_sessions,
+      background_ms: sessionTotals.background_ms,
+    },
+    buckets: SESSION_DURATION_LABELS.map((label, index) => ({
+      label,
+      count: bucketCounts[index],
+      total_ms: bucketTotals[index],
+    })).filter((bucket) => bucket.count > 0),
+  };
 
   return {
-    versions_all: versionRows,
-    versions_active: versionActiveRows.map((row) => ({
-      version: row.version,
-      platform: row.platform,
-      active: number(row.active),
-    })),
-    platforms: platformRows,
-    platforms_active: activePlatformRows.map((row) => ({ label: row.label, count: number(row.count) })),
-    os_versions: osVersions,
-    webview_versions: webviews,
-    manufacturers,
-    models,
-    screens,
-    locales,
-    languages,
-    timezones,
-    networks,
-    id_sources: idSources,
-    proxy: proxyRows,
-    original_ips: originalIps,
+    versions_all: sortedCounts(versionAll, 30),
+    versions_active: versionActiveRows,
+    platforms: sortedCounts(platformAll, 10),
+    platforms_active: sortedCounts(activePlatforms, 10),
+    os_versions: sortedCounts(osVersions, 20),
+    webview_versions: sortedCounts(webviewVersions, 20),
+    manufacturers: sortedCounts(manufacturers, 20),
+    models: sortedCounts(models, 20),
+    screens: sortedCounts(screens, 20),
+    locales: sortedCounts(locales, 20),
+    languages: sortedCounts(languages, 20),
+    timezones: sortedCounts(timezones, 20),
+    networks: sortedCounts(networks, 20),
+    id_sources: sortedCounts(idSources, 10),
+    proxy: sortedCounts(proxy, 10),
+    original_ips: sortedCounts(originalIps, 20),
     session_stats: sessionStats.stats,
     session_durations: sessionStats.buckets,
-    countries,
-    regions,
-    cities,
+    countries: sortedGeoCounts(countries, activeCountries, 20),
+    regions: sortedGeoCounts(regions, activeRegions, 20),
+    cities: sortedGeoCounts(cities, activeCities, 20),
   };
 }
 
 export async function getOverview(db, { app, days, today, offsetHours }) {
   const fromDay = addDays(today, -(days - 1));
-  const [series, summary, retention, timeDistribution, compare, lastReport, durationCutoff] =
+  const [series, summaries, retention, timeDistribution, lastReport, durationCutoff] =
     await Promise.all([
       getSeries(db, app, fromDay, today),
-      getSummaryStat(db, app, fromDay, today),
-      getRetention(db, app, fromDay, today, false),
+      getAppSummaries(db, fromDay, today),
+      getRetention(db, app, fromDay, today, true),
       getTimeDistribution(db, app, fromDay, today, offsetHours),
-      getCompare(db, fromDay, today),
       getLastReport(db, app),
       getDurationCutoff(db, app, today),
     ]);
 
+  const summary = aggregateSummaries(summaries, app);
+  const compare = APPS.map((name) => ({
+    app: name,
+    ...withDerivedSummary(aggregateSummaries(summaries, name)),
+  }));
   const total = summary.total_devices;
   const cards = {
     total_devices: total,
@@ -497,6 +714,7 @@ export async function getOverview(db, { app, days, today, offsetHours }) {
     hours: timeDistribution.hours,
     weekdays: timeDistribution.weekdays,
     compare,
+    retention_cohorts: retention.cohorts,
     duration_cutoff_day: durationCutoff,
     last_report_at: lastReport,
   };

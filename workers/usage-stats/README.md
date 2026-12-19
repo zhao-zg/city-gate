@@ -142,6 +142,8 @@ wrangler deploy
 
 管理 API 和导出仅支持登录 Cookie；查询参数 `app=all|bible|cx|books|sg`、`days=1..180`（默认 30）。所有 SQL 参数化；维度名称走白名单。管理入口为 `/admin/login` 与 `/admin/`（`/admin/login.html` 会被静态资源自动重定向到 `/admin/login`）；未登录访问 `/admin/` 会跳转到登录页。
 
+`/admin/api/overview`、`/admin/api/breakdown`、`/admin/api/retention` 的响应按完整 URL 使用 Cloudflare Cache API 缓存 300 秒，以减少 D1 读取；响应头 `X-Usage-Cache` 为 `HIT`/`MISS`，响应本身仍为 `Cache-Control: no-store`，传入 `refresh=1` 可绕过缓存并刷新。`/overview` 已包含留存 cohort，后台不再额外请求 `/retention`。
+
 ### 上报体（v1）
 
 顶层字段：`v`、`app`、`type`、`install_id`、`id_source`、`ts`（毫秒时间戳）、`app_version`、`platform`、`data`、`usage`。关键校验：
@@ -165,7 +167,9 @@ wrangler deploy
 
 ## 存储容量与维护
 
-D1 免费额度为 5 GB 存储。数据增长取决于日活设备数：
+D1 免费额度除存储外还包含每日读取行数。统计查询已尽量合并：应用汇总/对比复用同一组查询，趋势与留存汇总在 JS 中计算，`breakdown` 只读取原始汇总表和安装表各一次后在 JS 分组；管理接口响应另加 5 分钟缓存。后台前端不应高频轮询，需要新数据时使用刷新按钮（会带 `refresh=1`）。
+
+存储额度为 5 GB，数据增长取决于日活设备数：
 
 - `installations` 每设备一行（约几百字节），`daily_usage` 每设备每天一行（基础统计约一二百字节，加上最多 1000 条会话的 `sessions_json`，行大小会随使用次数增长；外加索引）。
 - 例：1 万台设备每天活跃，1 年约 365 万行日使用数据；含索引通常在 1–2 GB 量级。活跃设备更多或历史更长时应监控。

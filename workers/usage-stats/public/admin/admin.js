@@ -736,7 +736,6 @@
     if (!state.data) return;
     var overview = state.data.overview || {};
     var breakdown = state.data.breakdown || {};
-    var retention = state.data.retention || {};
     var cards = overview.cards || {};
     var filters = overview.filters || {};
     var series = Array.isArray(overview.series) ? overview.series : [];
@@ -748,29 +747,28 @@
 
     renderCards(cards);
     renderDaily(series);
-    renderRetention(cards.retention, retention);
+    renderRetention(cards.retention, { cohorts: overview.retention_cohorts || [] });
     renderCompare(overview.compare);
     renderTimeDistribution(overview.hours, overview.weekdays);
     renderBreakdown(breakdown);
   }
 
-  function loadDashboard() {
+  function loadDashboard(forceRefresh) {
     var seq = ++state.requestSeq;
-    var query = '?app=' + encodeURIComponent(state.app) + '&days=' + encodeURIComponent(String(state.days));
+    var query = '?app=' + encodeURIComponent(state.app) + '&days=' + encodeURIComponent(String(state.days))
+      + (forceRefresh === true ? '&refresh=1' : '');
     setBanner('');
     setBusy(true);
     if (state.data) els.updatedAt.textContent = '正在加载数据…';
 
     Promise.all([
       requestJson('/admin/api/overview' + query),
-      requestJson('/admin/api/breakdown' + query),
-      requestJson('/admin/api/retention' + query)
+      requestJson('/admin/api/breakdown' + query)
     ]).then(function (results) {
       if (seq !== state.requestSeq) return;
       state.data = {
         overview: results[0],
-        breakdown: results[1],
-        retention: results[2]
+        breakdown: results[1]
       };
       setBusy(false);
       renderAll();
@@ -842,7 +840,9 @@
     els.logoutButton.addEventListener('click', handleLogout);
     els.filterApp.addEventListener('change', handleFilterChange);
     els.filterDays.addEventListener('change', handleFilterChange);
-    els.refreshButton.addEventListener('click', loadDashboard);
+    els.refreshButton.addEventListener('click', function () {
+      loadDashboard(true);
+    });
 
     var resizeTimer = null;
     window.addEventListener('resize', function () {

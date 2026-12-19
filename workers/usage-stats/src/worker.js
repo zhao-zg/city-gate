@@ -42,6 +42,59 @@ const REPORT_CORS = {
   'Cache-Control': 'no-store',
 };
 
+const ADMIN_CACHEABLE_PATHS = new Set([
+  '/admin/api/overview',
+  '/admin/api/breakdown',
+  '/admin/api/retention',
+]);
+const ADMIN_CACHE_TTL_SECONDS = 300;
+
+function adminCache() {
+  if (typeof caches === 'undefined' || !caches || !caches.default) return null;
+  return caches.default;
+}
+
+function adminCacheKey(url) {
+  const key = new URL(url.toString());
+  key.searchParams.delete('refresh');
+  return new Request(key.toString(), { method: 'GET' });
+}
+
+async function readAdminCache(url) {
+  const cache = adminCache();
+  if (!cache) return null;
+  try {
+    return await cache.match(adminCacheKey(url));
+  } catch {
+    return null;
+  }
+}
+
+async function storeAdminCache(url, response) {
+  const cache = adminCache();
+  if (!cache) return response;
+  try {
+    const body = await response.clone().arrayBuffer();
+    const headers = new Headers(response.headers);
+    headers.set('Cache-Control', `public, max-age=${ADMIN_CACHE_TTL_SECONDS}`);
+    await cache.put(adminCacheKey(url), new Response(body, { status: response.status, headers }));
+    const outHeaders = new Headers(response.headers);
+    outHeaders.set('X-Usage-Cache', 'MISS');
+    return new Response(body, { status: response.status, headers: outHeaders });
+  } catch (error) {
+    console.warn('[usage-stats] admin cache store failed', error);
+    return response;
+  }
+}
+
+async function cachedAdminResponse(hit) {
+  if (!hit) return null;
+  const headers = new Headers(hit.headers);
+  headers.set('Cache-Control', 'no-store');
+  headers.set('X-Usage-Cache', 'HIT');
+  return new Response(hit.body, { status: hit.status, statusText: hit.statusText, headers });
+}
+
 const INSTALL_UPSERT = `
 INSERT INTO installations (
   app, install_id, id_source, first_seen, last_seen, first_day, last_day,
@@ -375,22 +428,33 @@ async function handleAdminApi(request, env, url) {
   const offsetHours = parseOffset(env.REPORT_TZ_OFFSET, 8);
   const today = dayKey(Date.now(), offsetHours);
   const options = { app: filters.app, days: filters.days, today, offsetHours };
+  const cacheable = ADMIN_CACHEABLE_PATHS.has(url.pathname);
+  const forceRefresh = url.searchParams.get('refresh') === '1';
+
+  if (cacheable && !forceRefresh) {
+    const hit = await cachedAdminResponse(await readAdminCache(url));
+    if (hit) return hit;
+  }
 
   try {
+    let response;
     switch (url.pathname) {
       case '/admin/api/me':
         return json({ ok: true, username: env.ADMIN_USERNAME });
       case '/admin/api/overview':
-        return json(await getOverview(env.DB, options));
+        response = json(await getOverview(env.DB, options));
+        break;
       case '/admin/api/breakdown': {
         const breakdown = await getBreakdown(env.DB, options.app, addDaysLocal(today, -(options.days - 1)), today);
-        return json({
+        response = json({
           filters: { app: options.app, days: options.days, today, from_day: addDaysLocal(today, -(options.days - 1)) },
           ...breakdown,
         });
+        break;
       }
       case '/admin/api/retention':
-        return json(await getRetentionPayload(env.DB, options));
+        response = json(await getRetentionPayload(env.DB, options));
+        break;
       case '/admin/api/export': {
         const csv = await buildCsv(env.DB, options);
         const fromDay = addDaysLocal(today, -(options.days - 1));
@@ -406,6 +470,7 @@ async function handleAdminApi(request, env, url) {
       default:
         return json({ ok: false, error: 'not found' }, 404);
     }
+    return cacheable ? await storeAdminCache(url, response) : response;
   } catch (error) {
     console.error('[usage-stats] admin API failed', error);
     return json({ ok: false, error: 'internal error' }, 500);
