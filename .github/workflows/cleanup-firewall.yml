@@ -1,0 +1,53 @@
+name: 清理旧 WAF 规则
+
+on:
+  workflow_dispatch:
+    inputs:
+      accounts:
+        description: '目标账户（1=账户1，2=账户2，1,2=两个账户）'
+        required: true
+        type: string
+        default: '1,2'
+      dry_run:
+        description: '仅预览，不删除（默认 true）'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup-firewall-1:
+    if: ${{ contains(github.event.inputs.accounts || '1,2', '1') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      - name: 设置 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: 清理旧 WAF Custom Rules（账户1）
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TOKEN_KEY: default
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: node scripts/cleanup-firewall.js
+
+  cleanup-firewall-2:
+    if: ${{ contains(github.event.inputs.accounts || '1,2', '2') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      - name: 设置 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: 清理旧 WAF Custom Rules（账户2）
+        env:
+          CLOUDFLARE_API_TOKEN_2: ${{ secrets.CLOUDFLARE_API_TOKEN_2 }}
+          TOKEN_KEY: account2
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: node scripts/cleanup-firewall.js
