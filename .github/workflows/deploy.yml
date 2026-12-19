@@ -10,6 +10,11 @@ on:
         required: false
         type: string
         default: '1,2'
+      skip_usage_migrations:
+        description: '跳过 usage-stats 的 D1 迁移应用（仅在迁移已全部应用且 D1 每日读取配额用尽时使用）'
+        required: false
+        type: boolean
+        default: false
   schedule:
     # 每周一 UTC 0:00 自动检查 DNS/Firewall 配置一致性
     - cron: '0 0 * * 1'
@@ -113,6 +118,7 @@ jobs:
       - name: 确保 D1 数据库并应用迁移
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          SKIP_USAGE_MIGRATIONS: ${{ github.event.inputs.skip_usage_migrations }}
         run: |
           set -euo pipefail
           cd workers/usage-stats
@@ -140,7 +146,11 @@ jobs:
           fi
           echo "使用 D1 数据库 ID：$DB_ID"
           sed -i "s|^database_id = .*|database_id = \"${DB_ID}\"|" wrangler.toml
-          wrangler d1 migrations apply app-usage-stats --remote
+          if [ "${SKIP_USAGE_MIGRATIONS:-false}" = "true" ]; then
+            echo "已按 workflow_dispatch 输入跳过 usage-stats D1 迁移应用"
+          else
+            wrangler d1 migrations apply app-usage-stats --remote
+          fi
       - name: 部署 usage-stats Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
