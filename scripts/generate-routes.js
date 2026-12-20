@@ -25,12 +25,17 @@ function isHuaweiCloudZone(zone) {
   return typeof zone === 'object' && zone !== null && zone.dnsProvider === 'huaweicloud';
 }
 
+// ── 判断 zone 是否使用 Pages 直连模式 ──────────────────────
+function isPagesDirectZone(zone) {
+  return typeof zone === 'object' && zone !== null && zone.pagesDirect === true;
+}
+
 // ── 从 DOMAIN_CONFIG_JSON 展开完整域名列表 ───────────────
 function expandDomains(config) {
   // 新格式：zones + prefixes
   // zones 元素支持字符串或对象 { name, noPreferred, dnsProvider }
-  // 华为云 DNS zone 的 Pages 子域名不走 Worker Route（走 Pages 自定义域名），
-  // 只有有 origin 的子域名仍需 Worker Route。
+  // 华为云 DNS zone / pagesDirect zone 的 Pages 子域名不走 Worker Route
+  // （走 Pages 自定义域名 + CF 原生代理），只有有 origin 的子域名仍需 Worker Route。
   if (config.zones && Array.isArray(config.groups)) {
     const domains = [];
     for (const group of config.groups) {
@@ -39,8 +44,8 @@ function expandDomains(config) {
         const zoneName = typeof zone === 'string' ? zone : (zone && zone.name);
         if (!zoneName) continue;
 
-        // 华为云 zone：只有 origin 子域名需要 Worker Route，Pages 子域名跳过
-        if (isHuaweiCloudZone(zone) && group.pages_project) {
+        // 华为云 / pagesDirect zone：只有 origin 子域名需要 Worker Route，Pages 子域名跳过
+        if ((isHuaweiCloudZone(zone) || isPagesDirectZone(zone)) && group.pages_project) {
           continue;
         }
         domains.push(`${group.prefix}.${zoneName}`);
@@ -149,4 +154,14 @@ function main() {
   }
 }
 
-main();
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  isHuaweiCloudZone,
+  isPagesDirectZone,
+  expandDomains,
+  parseDomainConfig,
+  generateRoutesTOML,
+};

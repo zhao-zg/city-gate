@@ -15,6 +15,9 @@ compatibility_date = "2024-12-01"
 #   { "name": "zzg.cc.cd", "noPreferred": true }  → 不使用优选域名，
 #     同步脚本（sync-cname.js）会将该 zone 的子域名直接 CNAME 到
 #     各前缀对应的源站 origin，不分配优选域名池
+#   { "name": "1189.dpdns.org", "pagesDirect": true } → Pages 前缀走 Pages 原生代理
+#     （Pages 自定义域名 + CNAME(proxied=true) → pages.dev），不生成 Worker Route，
+#     不参与优选 IP / A 记录分配；非 Pages 的 origin 前缀仍按原模式处理
 #
 # 华为云 zone 可选 ispSources 字段（三网分线路 IP 域名组）：
 #   { "name": "zzgxxx.eu.org", "dnsProvider": "huaweicloud", "ispSources": {
@@ -29,8 +32,8 @@ compatibility_date = "2024-12-01"
 DOMAIN_CONFIG_JSON = """
 {
   "zones": [
-    { "name": "zhaozg.dpdns.org", "noPreferred": true },
-    "1189.dpdns.org",
+    { "name": "zhaozg.dpdns.org", "noPreferred": true, "pagesDirect": true },
+    { "name": "1189.dpdns.org", "pagesDirect": true },
     { "name": "zzgxxx.eu.org", "dnsProvider": "huaweicloud" },
     { "name": "07170501.xyz", "dnsProvider": "huaweicloud", "ispSources": {
        "telecom": "ctcc.cloudflare.seeck.cn",

@@ -176,7 +176,7 @@ jobs:
           fi
 
   # ================================================================
-  #  Job 0c：Pages 自定义域名配置（华为云 DNS zone 子域名）
+  #  Job 0c：Pages 自定义域名配置（华为云 DNS zone / pagesDirect zone 子域名）
   # ================================================================
   setup-pages-domains:
     runs-on: ubuntu-latest
@@ -189,7 +189,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Pages 自定义域名配置（华为云 zone 子域名）
+      - name: Pages 自定义域名配置（华为云 / pagesDirect zone 子域名）
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: node scripts/setup-pages-domains.js

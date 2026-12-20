@@ -92,7 +92,7 @@ for (const dir of ['workers/city-gate', 'workers/city-gate-2']) {
     }, 0);
     console.log(file, '->', format, '格式, 分组数:', groups.length, '域名数:', domainCount);
 
-    // 校验 zones 元素格式（支持字符串或 { name, noPreferred }）
+    // 校验 zones 元素格式（支持字符串或 { name, noPreferred, pagesDirect, dnsProvider }）
     let hasErrors = false;
     for (const zone of config.zones || []) {
       if (typeof zone === 'string') continue;
@@ -103,6 +103,14 @@ for (const dir of ['workers/city-gate', 'workers/city-gate-2']) {
         }
         if (zone.noPreferred !== undefined && typeof zone.noPreferred !== 'boolean') {
           console.error(`  ERROR: zone "${zone.name || '?'}" 的 noPreferred 必须为布尔值`);
+          hasErrors = true;
+        }
+        if (zone.pagesDirect !== undefined && typeof zone.pagesDirect !== 'boolean') {
+          console.error(`  ERROR: zone "${zone.name || '?'}" 的 pagesDirect 必须为布尔值`);
+          hasErrors = true;
+        }
+        if (zone.pagesDirect === true && zone.dnsProvider === 'huaweicloud') {
+          console.error(`  ERROR: zone "${zone.name || '?'}" 的 pagesDirect 仅支持 Cloudflare DNS zone`);
           hasErrors = true;
         }
       } else {
@@ -122,7 +130,8 @@ for (const dir of ['workers/city-gate', 'workers/city-gate-2']) {
       }
     }
     if (hasErrors) {
-      console.log(file, '-> schedule 校验失败!');
+      console.log(file, '-> 配置校验失败!');
+      process.exitCode = 1;
     }
   } catch (e) {
     console.log(file, '-> JSON 非法:', e.message);

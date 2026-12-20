@@ -112,6 +112,17 @@ docker/
 - 字符串（默认）：使用优选 IP，`sync-dns.js` 分配 A 记录指向 CF 边缘优选 IP
 - 对象：`{ "name": "zzg.cc.cd", "noPreferred": true }` — 不使用优选 IP，直接 CNAME 到源站
 
+### Pages 直连（pagesDirect）
+
+`zones` 对象支持 `pagesDirect: true`。该 zone 下所有配置了 `pages_project` 的前缀改走 Pages 原生代理：
+
+- `setup-pages-domains.js` 为每个前缀添加 Pages 自定义域名，并在 CF DNS 创建 `CNAME(proxied=true) → *.pages.dev`
+- 不生成 Worker Route，不参与优选 IP / A 记录分配，也不受旧 SaaS 清理影响
+- 未配置 `pages_project` 的 `origin` 前缀（如 `answer`）仍按原模式走 Worker Route
+
+当前 `1189.dpdns.org` 与 `zhaozg.dpdns.org` 已启用该模式。`zhaozg.dpdns.org` 同时保留 `noPreferred`
+用于非 Pages 的 `answer` 前缀直连源站。
+
 ### DNS 托管在华为云（可选）
 
 `zones` 元素支持 `dnsProvider` 字段，将 DNS 记录管理从 Cloudflare 迁移到华为云 DNS：

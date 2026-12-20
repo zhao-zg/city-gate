@@ -2,7 +2,8 @@
 /**
  * setup-pages-domains.js
  *
- * 为华为云 DNS 托管的 zone 的子域名配置 Pages 自定义域名。
+ * 为华为云 DNS 托管的 zone 及 pagesDirect 标记的 Cloudflare zone 配置 Pages 自定义域名。
+ * pagesDirect zone 的 Pages 子域名走 Pages 原生 Cloudflare 代理，不再经过 Worker。
  *
  * 正确流程（三步顺序）：
  *   1. 本脚本：在 CF DNS 创建 CNAME(proxied=true) → pages.dev + 添加 Pages 自定义域名
@@ -22,6 +23,7 @@
  *      - 如果已有正确的 CNAME 则跳过（幂等）
  *   3. 在 Pages 项目上添加自定义域名
  *   4. 跳过有 origin 的子域名（走 Worker Route 路由）
+ *   5. 删除这些 Pages 子域名上的旧 Worker Route
  *
  * 环境变量：
  *   CLOUDFLARE_API_TOKEN — CF API Token（需 Account > Cloudflare Pages > Edit + Zone > DNS > Edit 权限）
@@ -167,7 +169,7 @@ async function deleteWorkerRoute(zoneId, routeId) {
 
 async function main() {
   console.log('╔════════════════════════════════════════════════╗');
-  console.log('║  Pages 自定义域名 + CNAME 配置（华为云 DNS zone）║');
+  console.log('║  Pages 自定义域名 + CNAME 配置（华为云 / 直连 zone）║');
   console.log('╚════════════════════════════════════════════════╝');
 
   if (dryRun) {
@@ -181,13 +183,16 @@ async function main() {
     throw new Error('未检测到任何 Zone 配置，请检查 workers/ 下的 wrangler.toml');
   }
 
-  // 只处理华为云 DNS 的 zone
-  const hwZones = zoneMap.filter(z => sc.zoneDnsProvider(z) === sc.DNS_PROVIDER_HW);
-  if (hwZones.length === 0) {
-    console.log('  无华为云 DNS zone，跳过');
+  // 只处理华为云 DNS 的 zone，以及标记了 pagesDirect 的 Cloudflare zone
+  const pagesZones = zoneMap.filter(z =>
+    sc.zoneDnsProvider(z) === sc.DNS_PROVIDER_HW ||
+    (sc.zoneDnsProvider(z) === sc.DNS_PROVIDER_CF && sc.isPagesDirectZone(z))
+  );
+  if (pagesZones.length === 0) {
+    console.log('  无需要配置 Pages 自定义域名的 zone，跳过');
     return;
   }
-  console.log(`  华为云 DNS zone: ${hwZones.map(z => z.zoneName).join(', ')}`);
+  console.log(`  目标 zone: ${pagesZones.map(z => z.zoneName).join(', ')}`);
 
   // 获取 Account ID
   console.log('\n── 获取 Account ID ──');
@@ -198,7 +203,7 @@ async function main() {
   const pagesMap = await fetchPagesDomains(accountId);
   console.log(`  查询到 ${pagesMap.size} 个 Pages 项目`);
 
-  // Step 3: 从 wrangler.toml 提取 prefix → pages_project 映射
+  // Step 3: 从 wrangler.toml 提取 fqdn → pages_project 映射
   const fs = require('fs');
   const path = require('path');
   const workersDir = path.join(__dirname, '..', 'workers');
@@ -218,11 +223,20 @@ async function main() {
       for (const zone of zones) {
         const zoneName = sc.zoneNameOf(zone);
         if (!zoneName) continue;
-        if (sc.zoneDnsProvider(zone) !== sc.DNS_PROVIDER_HW) continue;
+        const isHuaweiZone = sc.zoneDnsProvider(zone) === sc.DNS_PROVIDER_HW;
+        const isDirectCfZone = sc.zoneDnsProvider(zone) === sc.DNS_PROVIDER_CF && sc.isPagesDirectZone(zone);
+        if (!isHuaweiZone && !isDirectCfZone) continue;
+        const fqdn = `${group.prefix}.${zoneName}`;
         if (group.pages_project) {
-          prefixToPages.set(group.prefix, { pages_project: group.pages_project, zone_name: zoneName });
+          prefixToPages.set(fqdn, {
+            prefix: group.prefix,
+            fqdn,
+            pages_project: group.pages_project,
+            pages_domain: group.pages_domain || null,
+            zone_name: zoneName,
+          });
         } else if (group.origin) {
-          prefixToOrigin.set(group.prefix, { origin: group.origin, zone_name: zoneName });
+          prefixToOrigin.set(fqdn, { prefix: group.prefix, origin: group.origin, zone_name: zoneName });
         }
       }
     }
@@ -246,11 +260,11 @@ async function main() {
 
   // 按 zone 分组，每个 zone 只获取一次 zoneId
   const zoneGroups = new Map();
-  for (const [prefix, info] of prefixToPages) {
+  for (const [fqdn, info] of prefixToPages) {
     if (!zoneGroups.has(info.zone_name)) {
       zoneGroups.set(info.zone_name, []);
     }
-    zoneGroups.get(info.zone_name).push({ prefix, ...info });
+    zoneGroups.get(info.zone_name).push({ fqdn, ...info });
   }
 
   for (const [zoneName, items] of zoneGroups) {
@@ -268,9 +282,9 @@ async function main() {
     console.log(`  CF Zone ID: ${zoneId}`);
 
     for (const item of items) {
-      const fqdn = `${item.prefix}.${item.zone_name}`;
+      const fqdn = item.fqdn;
       const projectName = item.pages_project;
-      const pagesDomain = pagesMap.get(projectName);
+      const pagesDomain = item.pages_domain || pagesMap.get(projectName);
 
       if (!pagesDomain) {
         console.error(`\n  ▸ ${fqdn}: Pages 项目 "${projectName}" 未找到，跳过`);
@@ -391,8 +405,7 @@ async function main() {
   }
 
   // 对外部源站子域名打印提示
-  for (const [prefix, info] of prefixToOrigin) {
-    const fqdn = `${prefix}.${info.zone_name}`;
+  for (const [fqdn, info] of prefixToOrigin) {
     console.log(`\n  ⊘ ${fqdn} → 外部源站 ${info.origin}（走 Worker Route，跳过 Pages 自定义域名）`);
   }
 
@@ -410,7 +423,7 @@ async function main() {
   }
 
   console.log('\n  CNAME + Pages 自定义域名配置完成。');
-  console.log('  下一步：等待 Pages 自定义域名状态变 active 后，运行 setup-ns-delegation.js');
+  console.log('  下一步：等待 Pages 自定义域名状态变 active；华为云 zone 还需运行 setup-ns-delegation.js');
 }
 
 if (require.main === module) {

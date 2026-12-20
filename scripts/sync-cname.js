@@ -160,6 +160,16 @@ function isNoPreferredZone(zone) {
 }
 
 /**
+ * 判断 zone 是否标记为"Pages 直连"模式
+ * 标记方式：{ "name": "1189.dpdns.org", "pagesDirect": true }
+ * 该 zone 下所有 Pages 前缀不再走 Worker Route，改由 Pages 自定义域名
+ * + 同 zone 内 CNAME(proxied=true) → pages.dev 原生代理
+ */
+function isPagesDirectZone(zone) {
+  return typeof zone === 'object' && zone !== null && zone.pagesDirect === true;
+}
+
+/**
  * 剥离协议前缀，得到裸域名（CNAME content 使用）
  * https://sg-f3b.pages.dev → sg-f3b.pages.dev
  */
@@ -199,16 +209,30 @@ function buildZoneMapFromConfig(config, workerNameOrTokenKey) {
         const zoneDnsProv = (typeof zone === 'object' && zone.dnsProvider) || null;
         // zone 级 ispSources（可选，华为云三网分线路域名组）
         const zoneIspSources = (typeof zone === 'object' && zone.ispSources) || null;
+        // zone 级 Pages 直连标记（可选）
+        const pagesDirect = isPagesDirectZone(zone);
 
         let info = zoneInfo.get(zoneName);
         if (!info) {
-          info = { noPreferred: false, origins: {}, tokenKey: zoneTokenKey, dnsProvider: zoneDnsProv || DNS_PROVIDER_CF, ispSources: null };
+          info = {
+            noPreferred: false,
+            origins: {},
+            tokenKey: zoneTokenKey,
+            dnsProvider: zoneDnsProv || DNS_PROVIDER_CF,
+            ispSources: null,
+            pagesDirect: false,
+            pagesPrefixes: new Set(),
+          };
           zoneInfo.set(zoneName, info);
         }
         if (noPreferred) info.noPreferred = true;
+        if (pagesDirect) info.pagesDirect = true;
         if (zoneTokenKey) info.tokenKey = zoneTokenKey;
         if (zoneDnsProv) info.dnsProvider = zoneDnsProv;
         if (zoneIspSources) info.ispSources = zoneIspSources;
+        if (pagesDirect && group.pages_project) {
+          info.pagesPrefixes.add(group.prefix);
+        }
 
         // 记录每个前缀对应的源站（CNAME 直连目标）
         // 无论是否 noPreferred，有 origin 的前缀都需要记录
@@ -222,9 +246,14 @@ function buildZoneMapFromConfig(config, workerNameOrTokenKey) {
 
     const names = [...prefixSet];
     for (const [zoneName, info] of zoneInfo) {
+      // Pages 直连 zone：Pages 前缀由 setup-pages-domains.js 管理，
+      // 不再参与 Worker Route 生成、优选 IP / A 记录分配和旧 SaaS 清理。
+      const workerNames = info.pagesDirect
+        ? names.filter(prefix => !info.pagesPrefixes.has(prefix))
+        : names;
       zones.push({
         zoneName,
-        names,
+        names: workerNames,
         tokenKey: info.tokenKey || tokenKey,
         dnsProvider: info.dnsProvider || DNS_PROVIDER_CF,
         // noPreferred zone: origins 必须传递（CNAME 直连源站）
@@ -233,6 +262,8 @@ function buildZoneMapFromConfig(config, workerNameOrTokenKey) {
         ...(!info.noPreferred && Object.keys(info.origins).length > 0 ? { origins: info.origins } : {}),
         // 华为云 zone: ispSources 传递（per-zone 三网分线路域名组，可选）
         ...(info.ispSources ? { ispSources: info.ispSources } : {}),
+        // Pages 直连 zone: 记录 Pages 前缀供 setup-pages-domains.js 使用
+        ...(info.pagesDirect ? { pagesDirect: true, pagesPrefixes: [...info.pagesPrefixes] } : {}),
       });
     }
     return zones;
@@ -1296,6 +1327,7 @@ module.exports = {
   stripProtocol,
   zoneNameOf,
   isNoPreferredZone,
+  isPagesDirectZone,
   zoneDnsProvider,
   isCfDnsZone,
   WORKER_TOKEN_KEYS,
