@@ -100,13 +100,17 @@ async function main() {
       updated += 1;
     }
     if (fallback.length) {
-      const placeholders = fallback.map(() => '?').join(',');
-      await d1Query(
-        `UPDATE installations SET geo_source = 'cf', geo_updated_at = ?
-         WHERE rowid IN (${placeholders})`,
-        [Date.now(), ...fallback],
-      );
-      cfMarked += fallback.length;
+      // D1 caps bound parameters per statement; update fallback rows in chunks.
+      for (let i = 0; i < fallback.length; i += 50) {
+        const chunk = fallback.slice(i, i + 50);
+        const placeholders = chunk.map(() => '?').join(',');
+        await d1Query(
+          `UPDATE installations SET geo_source = 'cf', geo_updated_at = ?
+           WHERE rowid IN (${placeholders})`,
+          [Date.now(), ...chunk],
+        );
+        cfMarked += chunk.length;
+      }
     }
     console.log(`已扫描 ${processed} 行，回填 ${updated} 行，标记为 cf 兜底 ${cfMarked} 行`);
     if (rows.length < limit) break;
