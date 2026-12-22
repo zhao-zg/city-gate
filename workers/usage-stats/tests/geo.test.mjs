@@ -4,9 +4,11 @@ import {
   Searcher,
   geoEnabled,
   isPublicIpv4,
+  isPublicIpv6,
   lookupXdbRegion,
   normalizeLookupIp,
   parseIPv4,
+  parseIPv6,
   parseRegionString,
   resetGeoCache,
   resolveGeo,
@@ -79,12 +81,68 @@ function sampleXdb() {
   ]);
 }
 
-function fakeKv(xdb, onGet) {
+const ENTRY6 = 38;
+const CN_V6_IP = '240e:3b7:100::1';
+const CN_V6_START = [0x24, 0x0e, 0x03, 0xb7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const CN_V6_END = [0x24, 0x0e, 0x03, 0xb7, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+
+/** Build a minimal v3 IPv6 xdb (16-byte big-endian index entries). */
+function buildXdbV6(entries) {
+  let dataOffset = HEADER + VECTOR + entries.length * ENTRY6;
+  const encoded = entries.map(({ region }) => {
+    const bytes = new TextEncoder().encode(region);
+    const ptr = dataOffset;
+    dataOffset += bytes.byteLength;
+    return { ptr, len: bytes.byteLength, bytes };
+  });
+  const buffer = new ArrayBuffer(dataOffset);
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  view.setUint16(0, 3, true);
+  view.setUint16(16, 6, true);
+
+  const indexStart = HEADER + VECTOR;
+  const firstByPrefix = new Map();
+  entries.forEach((entry, index) => {
+    const p = indexStart + index * ENTRY6;
+    bytes.set(entry.start, p);
+    bytes.set(entry.end, p + 16);
+    view.setUint16(p + 32, encoded[index].len, true);
+    view.setUint32(p + 34, encoded[index].ptr, true);
+    const key = (entry.start[0] << 8) | entry.start[1];
+    let range = firstByPrefix.get(key);
+    if (!range) {
+      range = { start: p, end: p + ENTRY6 };
+      firstByPrefix.set(key, range);
+    } else {
+      range.end = p + ENTRY6;
+    }
+    bytes.set(encoded[index].bytes, encoded[index].ptr);
+  });
+  for (const [key, range] of firstByPrefix) {
+    const il0 = key >> 8;
+    const il1 = key & 0xff;
+    const vectorOffset = HEADER + il0 * 256 * 8 + il1 * 8;
+    view.setUint32(vectorOffset, range.start, true);
+    view.setUint32(vectorOffset + 4, range.end, true);
+  }
+  return buffer;
+}
+
+function sampleXdbV6() {
+  return buildXdbV6([
+    { start: CN_V6_START, end: CN_V6_END, region: CN_REGION },
+  ]);
+}
+
+function fakeKv(xdb, onGet, v6Parts = null) {
   return {
     async get(key, type) {
       if (onGet) onGet(key, type);
-      if (key !== 'ip2region_v4.xdb') return null;
-      return xdb ? xdb.slice(0) : null;
+      if (key === 'ip2region_v4.xdb') return xdb ? xdb.slice(0) : null;
+      if (v6Parts && key === 'ip2region_v6_part1') return v6Parts[0];
+      if (v6Parts && key === 'ip2region_v6_part2') return v6Parts[1];
+      return null;
     },
   };
 }
@@ -217,4 +275,57 @@ test('lookupXdbRegion returns null for non-CN or invalid IPs', () => {
   assert.equal(lookupXdbRegion(searcher, US_IP), null);
   assert.equal(lookupXdbRegion(searcher, '10.0.0.1'), null);
   assert.equal(lookupXdbRegion(null, CN_IP), null);
+});
+
+test('parseIPv6 / isPublicIpv6 handle common forms', () => {
+  assert.equal(parseIPv6('240e:3b7:100::1').length, 16);
+  assert.equal(parseIPv6('240E:03B7:0100:0000:0000:0000:0000:0001').length, 16);
+  assert.deepEqual(
+    Array.from(parseIPv6('::1').slice(0, 2)),
+    [0, 0],
+  );
+  assert.equal(parseIPv6('2001:db8::1')[2], 0x0d);
+  assert.equal(parseIPv6('::ffff:113.118.113.77')[12], 113);
+  assert.equal(parseIPv6('::ffff:113.118.113.77')[15], 77);
+  assert.equal(parseIPv6('not-an-ip'), null);
+  assert.equal(parseIPv6('240e:3b7::100::1'), null);
+  assert.equal(parseIPv6('12345::1'), null);
+
+  assert.equal(isPublicIpv6('240e:3b7:100::1'), true);
+  assert.equal(isPublicIpv6('2001:db8::1'), false);
+  assert.equal(isPublicIpv6('::1'), false);
+  assert.equal(isPublicIpv6('fc00::1'), false);
+  assert.equal(isPublicIpv6('fe80::1'), false);
+  assert.equal(isPublicIpv6('ff02::1'), false);
+});
+
+test('Searcher binary-searches a minimal IPv6 xdb', () => {
+  const searcher = new Searcher(sampleXdbV6());
+  assert.equal(searcher.version, 6);
+  assert.equal(searcher.searchIPv6(CN_V6_IP), CN_REGION);
+  assert.equal(searcher.search(CN_V6_IP), CN_REGION);
+  assert.equal(searcher.searchIPv6('240e:3b8::1'), '');
+  assert.equal(searcher.searchIPv4(CN_IP), '');
+});
+
+test('resolveGeo prefers ip2region for CN IPv6 from sharded KV xdb', async () => {
+  resetGeoCache();
+  const v6 = sampleXdbV6();
+  const bytes = new Uint8Array(v6);
+  const split = Math.ceil(bytes.byteLength / 2);
+  const part1 = bytes.slice(0, split).buffer;
+  const part2 = bytes.slice(split).buffer;
+  const env = { GEO_KV: fakeKv(sampleXdb(), undefined, [part1, part2]) };
+  const cf = { country: 'US', region: 'California', city: 'San Jose' };
+  const result = await resolveGeo(env, { ip: CN_V6_IP, original_ip: CN_V6_IP }, cf);
+  assert.equal(result.source, 'ip2region');
+  assert.equal(result.country, 'CN');
+  assert.equal(result.city, '深圳市');
+  assert.equal(result.ip, CN_V6_IP);
+
+  const searcher = new Searcher([bytes.slice(0, split), bytes.slice(split)]);
+  assert.equal(searcher.searchIPv6(CN_V6_IP), CN_REGION);
+  assert.deepEqual(lookupXdbRegion([new Searcher(sampleXdb()), new Searcher(sampleXdbV6())], CN_V6_IP), {
+    ip: CN_V6_IP, country: 'CN', region: '广东省', city: '深圳市', isp: '电信',
+  });
 });

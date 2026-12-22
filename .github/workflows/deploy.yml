@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
       sync_usage_geo:
-        description: '同步 usage-stats 离线 IP 库（ip2region v4 xdb 上传到 GEO_KV；首次或升级库时勾选）'
+        description: '同步 usage-stats 离线 IP 库（ip2region v4 + v6 xdb 上传到 GEO_KV；首次或升级库时勾选）'
         required: false
         type: boolean
         default: false

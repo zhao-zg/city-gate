@@ -2,15 +2,17 @@
 /**
  * usage-stats 历史记录地区回填脚本（可重复执行）。
  *
- * 读取 installations 中 geo_source 为空的历史行，用 ip2region IPv4 xdb 解析
- * original_ip（代理时）或 ip（直连时）；仅当解析结果为中国大陆且带城市时写入
+ * 读取 installations 中 geo_source 为空的历史行（以及此前被标记为 cf 但缺少
+ * geo_ip 的 IPv6 行），用 ip2region IPv4/IPv6 xdb 解析 original_ip（代理时）或
+ * ip（直连时）；仅当解析结果为中国大陆且带城市时写入
  * geo_country/geo_region/geo_city/geo_isp/geo_source/geo_ip/geo_updated_at。
- * 其他行标记 geo_source = 'cf'（不写 geo_ip），查询时继续使用原有 Cloudflare 字段，
- * 因此不会再次被本脚本选中。
+ * 其他行标记 geo_source = 'cf' 并记录 geo_ip，查询时继续使用原有 Cloudflare
+ * 字段，因此不会再次被本脚本选中。
  *
  * 依赖环境变量：
  *   CLOUDFLARE_API_TOKEN、CLOUDFLARE_ACCOUNT_ID、USAGE_DATABASE_ID
- *   XDB_PATH 本地 ip2region_v4.xdb（或 GEO_KV 不可用时从 GitHub release 下载）
+ *   XDB_PATH   本地 ip2region_v4.xdb
+ *   XDB_V6_PATH 本地 ip2region_v6.xdb（可选；缺失时 IPv6 行标记为 cf 兜底）
  * 可选：BACKFILL_BATCH（默认 200）、BACKFILL_MAX_ROWS（默认 0=不限）
  *
  * 用法：
@@ -23,6 +25,7 @@ const DATABASE_ID = process.env.USAGE_DATABASE_ID || '';
 const ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID || '';
 const TOKEN = process.env.CLOUDFLARE_API_TOKEN || '';
 const XDB_PATH = process.env.XDB_PATH || '';
+const XDB_V6_PATH = process.env.XDB_V6_PATH || '';
 const BATCH_LIMIT = Math.max(1, Math.min(500, Number(process.env.BACKFILL_BATCH) || 200));
 const MAX_ROWS = Number(process.env.BACKFILL_MAX_ROWS) || 0;
 
@@ -61,7 +64,14 @@ async function main() {
   ).href;
   const { Searcher, lookupXdbRegion } = await import(geoUrl);
 
-  const searcher = new Searcher(new Uint8Array(fs.readFileSync(XDB_PATH)));
+  const searchers = [new Searcher(new Uint8Array(fs.readFileSync(XDB_PATH)))];
+  if (XDB_V6_PATH && fs.existsSync(XDB_V6_PATH)) {
+    searchers.push(new Searcher(new Uint8Array(fs.readFileSync(XDB_V6_PATH))));
+    console.log('已加载 IPv6 ip2region xdb');
+  } else {
+    console.log('未提供 IPv6 xdb，IPv6 地址将标记为 cf 兜底');
+  }
+
   let processed = 0;
   let updated = 0;
   let cfMarked = 0;
@@ -72,6 +82,7 @@ async function main() {
       `SELECT rowid, app, install_id, original_ip, ip
        FROM installations
        WHERE geo_source IS NULL OR geo_source = ''
+          OR (geo_source = 'cf' AND (geo_ip IS NULL OR geo_ip = ''))
        ORDER BY rowid LIMIT ${limit}`,
     );
     if (!rows.length) break;
@@ -81,11 +92,11 @@ async function main() {
     for (const row of rows) {
       processed += 1;
       const rawIp = row.original_ip || row.ip || '';
-      const result = lookupXdbRegion(searcher, rawIp);
+      const result = lookupXdbRegion(searchers, rawIp);
       if (result) {
         updates.push({ rowid: row.rowid, ...result, updated_at: Date.now() });
       } else {
-        fallback.push(row.rowid);
+        fallback.push({ rowid: row.rowid, ip: rawIp });
       }
     }
 
@@ -99,18 +110,14 @@ async function main() {
       );
       updated += 1;
     }
-    if (fallback.length) {
-      // D1 caps bound parameters per statement; update fallback rows in chunks.
-      for (let i = 0; i < fallback.length; i += 50) {
-        const chunk = fallback.slice(i, i + 50);
-        const placeholders = chunk.map(() => '?').join(',');
-        await d1Query(
-          `UPDATE installations SET geo_source = 'cf', geo_updated_at = ?
-           WHERE rowid IN (${placeholders})`,
-          [Date.now(), ...chunk],
-        );
-        cfMarked += chunk.length;
-      }
+    for (const f of fallback) {
+      // Single-row updates stay well below D1's bound-parameter limit.
+      await d1Query(
+        `UPDATE installations SET geo_source = 'cf', geo_ip = ?, geo_updated_at = ?
+         WHERE rowid = ?`,
+        [f.ip || null, Date.now(), f.rowid],
+      );
+      cfMarked += 1;
     }
     console.log(`已扫描 ${processed} 行，回填 ${updated} 行，标记为 cf 兜底 ${cfMarked} 行`);
     if (rows.length < limit) break;

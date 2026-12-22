@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 /**
- * usage-stats 离线 IP 库（ip2region IPv4 xdb）上传脚本。
+ * usage-stats 离线 IP 库（ip2region IPv4 + IPv6 xdb）上传脚本。
  *
  * - 自动查找或创建名为 usage-stats-GEO 的 KV namespace，并把 id 写回
  *   workers/usage-stats/wrangler.toml 的 [[kv_namespaces]] binding = "GEO_KV"。
  * - 下载 ip2region 最新 release 的 data/ip2region_v4.xdb，以二进制值写入 KV
- *   的 `ip2region_v4.xdb`（Worker 侧懒加载到内存并缓存）。
+ *   的 `ip2region_v4.xdb`。
+ * - 下载 data/ip2region_v6.xdb（约 37MB，超过 KV 单值 25MiB 限制），拆成
+ *   两个分片写入 KV：`ip2region_v6_part1`、`ip2region_v6_part2`。
+ *   Worker 侧懒加载 v4/v6 到内存并缓存。
  *
  * 环境变量：
  *   CLOUDFLARE_API_TOKEN        必需，Account:Read + KV:Edit 权限
@@ -13,6 +16,7 @@
  *   USAGE_GEO_KV_NAMESPACE_ID   可选，直接指定 namespace id（跳过查找/创建）
  *   IP2REGION_VERSION           可选，指定 release tag（默认取最新）
  *   FORCE_UPLOAD                可选，设为 1 时即使 KV 已有也重新上传
+ *   SKIP_V6                     可选，设为 1 时跳过 v6 xdb 下载/上传
  *   USAGE_GEO_SYNC_TOML_ONLY    可选，设为 1 时只查找/创建 namespace 并写回
  *                               wrangler.toml，不下载/上传 xdb
  *
@@ -23,7 +27,10 @@ const fs = require('fs');
 const path = require('path');
 
 const V4_KEY = 'ip2region_v4.xdb';
+const V6_KEYS = ['ip2region_v6_part1', 'ip2region_v6_part2'];
 const VERSION_KEY = 'ip2region_version';
+// KV value limit is 25 MiB; the ~37 MB IPv6 xdb is split into two ~18.6 MB parts.
+const KV_MAX_PART_SIZE = 25 * 1024 * 1024;
 const KV_NAMESPACE_TITLE = process.env.USAGE_GEO_KV_TITLE || 'usage-stats-GEO';
 const TOML_PATH = process.env.USAGE_WRANGLER_TOML_PATH
   || path.resolve(__dirname, '..', 'workers', 'usage-stats', 'wrangler.toml');
@@ -131,14 +138,14 @@ async function getReleaseTag() {
   return data.tag_name;
 }
 
-async function downloadV4(tag) {
-  const url = `https://github.com/lionsoul2014/ip2region/raw/${tag}/data/ip2region_v4.xdb`;
+async function downloadXdb(tag, name, minBytes) {
+  const url = `https://github.com/lionsoul2014/ip2region/raw/${tag}/data/${name}`;
   console.log(`下载 ${tag} 的 ${url}`);
   const res = await fetch(url, { headers: { 'User-Agent': 'city-gate-update-script' } });
-  if (!res.ok) throw new Error(`下载 v4 xdb 失败: HTTP ${res.status}`);
+  if (!res.ok) throw new Error(`下载 ${name} 失败: HTTP ${res.status}`);
   const buffer = new Uint8Array(await res.arrayBuffer());
-  console.log(`v4 xdb 大小: ${(buffer.byteLength / 1024 / 1024).toFixed(1)} MB`);
-  if (buffer.byteLength < 512 * 1024) throw new Error('v4 xdb 看起来不完整');
+  console.log(`${name} 大小: ${(buffer.byteLength / 1024 / 1024).toFixed(1)} MB`);
+  if (buffer.byteLength < minBytes) throw new Error(`${name} 看起来不完整`);
   return buffer;
 }
 
@@ -171,6 +178,30 @@ async function putKvValue(namespaceId, key, value, metadata = {}) {
   if (!res.ok) throw new Error(`KV 写入失败: HTTP ${res.status} ${await res.text()}`);
 }
 
+/** Split the IPv6 xdb into KV-sized shards and upload each shard. */
+async function putShardedXdb(namespaceId, keys, buffer) {
+  const totalSize = buffer.byteLength;
+  const partSize = Math.ceil(totalSize / keys.length);
+  if (partSize > KV_MAX_PART_SIZE) {
+    const needed = Math.ceil(totalSize / KV_MAX_PART_SIZE);
+    throw new Error(
+      `v6 xdb (${(totalSize / 1024 / 1024).toFixed(1)} MB) 需要至少 ${needed} 个分片，`
+      + `但只提供了 ${keys.length} 个 key`,
+    );
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const start = i * partSize;
+    const end = Math.min(start + partSize, totalSize);
+    const chunk = buffer.slice(start, end);
+    console.log(`上传分片 ${i + 1}/${keys.length}: ${keys[i]} (${(chunk.byteLength / 1024 / 1024).toFixed(1)} MB)`);
+    await putKvValue(namespaceId, keys[i], chunk, {
+      part: i + 1,
+      total_parts: keys.length,
+      total_size: totalSize,
+    });
+  }
+}
+
 async function main() {
   requireEnv();
   const namespaceId = await ensureKvNamespace();
@@ -180,27 +211,59 @@ async function main() {
     return;
   }
 
+  const skipV6 = process.env.SKIP_V6 === '1';
   const tag = await getReleaseTag();
   const currentVersion = await readKvText(namespaceId, VERSION_KEY);
-  const hasV4 = await kvExists(namespaceId, V4_KEY);
   const force = process.env.FORCE_UPLOAD === '1';
-  if (hasV4 && currentVersion === tag && !force) {
-    console.log(`KV 已是 ${tag} 且 v4 键存在，跳过（FORCE_UPLOAD=1 可强制上传）`);
+  const hasV4 = await kvExists(namespaceId, V4_KEY);
+  let hasV6 = false;
+  if (!skipV6) {
+    hasV6 = true;
+    for (const key of V6_KEYS) {
+      if (!(await kvExists(namespaceId, key))) {
+        hasV6 = false;
+        break;
+      }
+    }
+  }
+  const v4Fresh = hasV4 && !force;
+  const v6Fresh = skipV6 || (hasV6 && !force);
+  if (v4Fresh && v6Fresh && currentVersion === tag) {
+    console.log(`KV 已是 ${tag} 且 v4/v6 键存在，跳过（FORCE_UPLOAD=1 可强制上传）`);
     return;
   }
 
-  const buffer = await downloadV4(tag);
-  await putKvValue(namespaceId, V4_KEY, buffer, {
-    version: tag,
-    updated_at: new Date().toISOString(),
-  });
+  if (!hasV4 || force) {
+    const v4 = await downloadXdb(tag, 'ip2region_v4.xdb', 512 * 1024);
+    await putKvValue(namespaceId, V4_KEY, v4, {
+      version: tag,
+      updated_at: new Date().toISOString(),
+    });
+  } else {
+    console.log(`KV 已有 ${V4_KEY}，跳过（FORCE_UPLOAD=1 可强制上传）`);
+  }
+
+  if (skipV6) {
+    console.log('SKIP_V6=1，跳过 IPv6 xdb');
+  } else if (!hasV6 || force) {
+    try {
+      const v6 = await downloadXdb(tag, 'ip2region_v6.xdb', 5 * 1024 * 1024);
+      await putShardedXdb(namespaceId, V6_KEYS, v6);
+    } catch (error) {
+      // v6 失败不应阻塞 v4 部署
+      console.warn(`v6 xdb 处理失败（不影响 v4）: ${error.message}`);
+    }
+  } else {
+    console.log(`KV 已有 ${V6_KEYS.join(', ')}，跳过（FORCE_UPLOAD=1 可强制上传）`);
+  }
+
   await putKvValue(
     namespaceId,
     VERSION_KEY,
     new TextEncoder().encode(tag),
     { updated_at: new Date().toISOString() },
   );
-  console.log(`完成: ${V4_KEY} 已更新到 ${tag} (namespace ${namespaceId})`);
+  console.log(`完成: v4=${V4_KEY}${skipV6 ? '' : `, v6=${V6_KEYS.join(', ')}`} 已更新到 ${tag} (namespace ${namespaceId})`);
 }
 
 main().catch((error) => {

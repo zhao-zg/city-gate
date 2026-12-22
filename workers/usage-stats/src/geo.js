@@ -1,8 +1,9 @@
 // Offline IP geolocation for usage-stats reports.
-// CN IPv4 addresses prefer the bundled ip2region xdb; overseas, private, IPv6
-// or missing-xdb cases fall back to Cloudflare request.cf. The xdb is loaded
-// once per isolate from the optional GEO_KV binding and cached in memory.
-// No external HTTP lookup is performed and IPs never leave the Worker for this.
+// CN IPv4/IPv6 addresses prefer the bundled ip2region xdb; overseas, private,
+// or missing-xdb cases fall back to Cloudflare request.cf. The xdb files are
+// loaded once per isolate from the optional GEO_KV binding and cached in
+// memory (the ~37 MB IPv6 xdb is stored as two KV chunks). No external HTTP
+// lookup is performed and IPs never leave the Worker for this.
 
 import { sanitizeText } from './validation.js';
 
@@ -12,10 +13,16 @@ const VECTOR_INDEX_ROWS = 256;
 const VECTOR_INDEX_SIZE = 8;
 const VECTOR_INDEX_LENGTH = VECTOR_INDEX_COLS * VECTOR_INDEX_ROWS * VECTOR_INDEX_SIZE;
 const XDB_V4_KEY = 'ip2region_v4.xdb';
+// KV single value limit is 25 MiB; the ~37 MB IPv6 xdb is split across two keys.
+const XDB_V6_KEYS = ['ip2region_v6_part1', 'ip2region_v6_part2'];
+const XDB_V4_INDEX_SIZE = 14; // start_ip(4) + end_ip(4) + data_len(2) + data_ptr(4)
+const XDB_V6_INDEX_SIZE = 38; // start_ip(16) + end_ip(16) + data_len(2) + data_ptr(4)
 const EMPTY_VALUE = '0';
 
 let searcherV4 = null;
+let searcherV6 = null;
 let loadingV4 = null;
+let loadingV6 = null;
 
 function cleanPart(value) {
   if (value === null || value === undefined) return '';
@@ -39,6 +46,52 @@ export function parseIPv4(ip) {
     const value = Number(parts[i]);
     if (value > 255) return null;
     bytes[i] = value;
+  }
+  return bytes;
+}
+
+const HEX_GROUP_RE = /^[0-9a-f]{1,4}$/;
+
+/**
+ * Parse an IPv6 address (with optional :: compression and embedded dotted IPv4
+ * tail) into 16 big-endian bytes; returns null for anything invalid.
+ */
+export function parseIPv6(ip) {
+  if (typeof ip !== 'string') return null;
+  let text = ip.trim().toLowerCase();
+  const zone = text.indexOf('%');
+  if (zone !== -1) text = text.slice(0, zone);
+  if (!text.includes(':') || text.length > 45) return null;
+
+  if (text.includes('.')) {
+    const lastColon = text.lastIndexOf(':');
+    if (lastColon === -1) return null;
+    const v4 = parseIPv4(text.slice(lastColon + 1));
+    if (!v4) return null;
+    const high = ((v4[0] << 8) | v4[1]).toString(16);
+    const low = ((v4[2] << 8) | v4[3]).toString(16);
+    text = `${text.slice(0, lastColon + 1)}${high}:${low}`;
+  }
+
+  const doubleColon = text.split('::');
+  if (doubleColon.length > 2) return null;
+  let groups;
+  if (doubleColon.length === 2) {
+    const left = doubleColon[0] ? doubleColon[0].split(':') : [];
+    const right = doubleColon[1] ? doubleColon[1].split(':') : [];
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...Array(missing).fill('0'), ...right];
+  } else {
+    groups = text.split(':');
+    if (groups.length !== 8) return null;
+  }
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 8; i++) {
+    if (!HEX_GROUP_RE.test(groups[i])) return null;
+    const value = parseInt(groups[i], 16);
+    bytes[i * 2] = (value >> 8) & 0xff;
+    bytes[i * 2 + 1] = value & 0xff;
   }
   return bytes;
 }
@@ -82,59 +135,146 @@ export function isPublicIpv4(ip) {
 }
 
 /**
- * In-memory ip2region xdb v3/v2 (IPv4) searcher, ported from the official
- * JavaScript binding without any fs dependency.
+ * Public IPv6 only: global unicast 2000::/3 excluding documentation ranges.
+ * Loopback (::1), unspecified (::), ULA (fc00::/7), link-local (fe80::/10) and
+ * multicast (ff00::/8) all fail the global-unicast check.
+ */
+export function isPublicIpv6(ip) {
+  const bytes = parseIPv6(ip);
+  if (!bytes) return false;
+  if ((bytes[0] & 0xe0) !== 0x20) return false;
+  // 2001:db8::/32 documentation
+  if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) return false;
+  // 2001:2::/48 benchmarking
+  if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x02) return false;
+  // 2001:10::/28 ORCHID / 2001:20::/28 ORCHIDv2 are not routable addresses
+  if (bytes[0] === 0x20 && bytes[1] === 0x01 && (bytes[2] & 0xff) === 0x00 && (bytes[3] & 0xf0) === 0x10) return false;
+  return true;
+}
+
+function toBytes(value) {
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  throw new TypeError('xdb data must be binary');
+}
+
+function readU16LE(bytes, offset) {
+  return bytes[offset] | (bytes[offset + 1] << 8);
+}
+
+function readU32LE(bytes, offset) {
+  return (
+    bytes[offset]
+    | (bytes[offset + 1] << 8)
+    | (bytes[offset + 2] << 16)
+    | (bytes[offset + 3] << 24)
+  ) >>> 0;
+}
+
+/**
+ * In-memory ip2region xdb v3/v2 searcher (IPv4 and IPv6), ported from the
+ * official JavaScript binding without any fs dependency.
+ *
+ * `xdb` may be one buffer or an array of chunks (the IPv6 xdb is kept as two
+ * KV chunks to avoid a transient 2x concatenation buffer). Reads that cross a
+ * chunk boundary are copied into a small temporary array.
  */
 export class Searcher {
   constructor(xdb) {
-    const bytes = xdb instanceof Uint8Array ? xdb : new Uint8Array(xdb);
-    if (bytes.byteLength < HEADER_INFO_LENGTH + VECTOR_INDEX_LENGTH) {
+    const raw = Array.isArray(xdb) ? xdb : [xdb];
+    const chunks = raw.map(toBytes).filter((chunk) => chunk.byteLength > 0);
+    let total = 0;
+    const offsets = [];
+    for (const chunk of chunks) {
+      offsets.push(total);
+      total += chunk.byteLength;
+    }
+    if (total < HEADER_INFO_LENGTH + VECTOR_INDEX_LENGTH) {
       throw new Error('xdb file too small');
     }
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const headerVersion = view.getUint16(0, true);
+    this.chunks = chunks;
+    this.chunkOffsets = offsets;
+    this.byteLength = total;
+
+    const header = this._read(0, 18);
+    const headerVersion = readU16LE(header, 0);
     if (headerVersion === 2) {
       this.version = 4;
     } else if (headerVersion === 3) {
-      const ipVersion = view.getUint16(16, true);
-      if (ipVersion !== 4) throw new Error(`unsupported xdb ip version: ${ipVersion}`);
-      this.version = 4;
+      const ipVersion = readU16LE(header, 16);
+      if (ipVersion === 4) this.version = 4;
+      else if (ipVersion === 6) this.version = 6;
+      else throw new Error(`unsupported xdb ip version: ${ipVersion}`);
     } else {
       throw new Error(`unsupported xdb structure: ${headerVersion}`);
     }
-    this.buf = bytes;
-    this.view = view;
-    this.indexSize = 14; // start_ip(4) + end_ip(4) + data_len(2) + data_ptr(4)
+    this.indexSize = this.version === 6 ? XDB_V6_INDEX_SIZE : XDB_V4_INDEX_SIZE;
   }
 
-  _compare(ipBytes, entryOffset, ipOffset) {
-    // IPv4 entries are stored little-endian; input bytes are big-endian.
-    let j = entryOffset + ipOffset + 3;
-    for (let i = 0; i < 4; i++, j--) {
+  /** Read `length` bytes at `offset`, copying only when it spans chunks. */
+  _read(offset, length) {
+    if (length <= 0) return new Uint8Array(0);
+    if (offset < 0 || offset + length > this.byteLength) return null;
+    if (this.chunks.length === 1) return this.chunks[0].subarray(offset, offset + length);
+    // Find the chunk that contains `offset` (largest chunkOffset <= offset).
+    let lo = 0;
+    let hi = this.chunks.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (this.chunkOffsets[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    const out = new Uint8Array(length);
+    let written = 0;
+    let pos = offset;
+    let index = lo;
+    while (written < length && index < this.chunks.length) {
+      const chunk = this.chunks[index];
+      const local = pos - this.chunkOffsets[index];
+      const take = Math.min(length - written, chunk.byteLength - local);
+      if (take <= 0) {
+        index += 1;
+        continue;
+      }
+      out.set(chunk.subarray(local, local + take), written);
+      written += take;
+      pos += take;
+      index += 1;
+    }
+    return written === length ? out : null;
+  }
+
+  _compareIp(ipBytes, entry, ipOffset) {
+    if (this.version === 4) {
+      // IPv4 entries store IPs little-endian; input bytes are big-endian.
+      let j = ipOffset + 3;
+      for (let i = 0; i < 4; i++, j--) {
+        const a = ipBytes[i];
+        const b = entry[j];
+        if (a !== b) return a < b ? -1 : 1;
+      }
+      return 0;
+    }
+    // IPv6 entries store big-endian bytes in network order.
+    for (let i = 0; i < 16; i++) {
       const a = ipBytes[i];
-      const b = this.buf[j];
-      if (a < b) return -1;
-      if (a > b) return 1;
+      const b = entry[ipOffset + i];
+      if (a !== b) return a < b ? -1 : 1;
     }
     return 0;
   }
 
-  /** @returns {string} region string, or '' when the address has no segment. */
-  searchIPv4(ip) {
-    const bytes = parseIPv4(ip);
-    if (!bytes) return '';
-    const buf = this.buf;
-    const view = this.view;
-    const indexSize = this.indexSize;
-    const il0 = bytes[0];
-    const il1 = bytes[1];
-    const idx = il0 * VECTOR_INDEX_COLS * VECTOR_INDEX_SIZE + il1 * VECTOR_INDEX_SIZE;
-    const vectorOffset = HEADER_INFO_LENGTH + idx;
-    if (vectorOffset + 8 > buf.byteLength) return '';
-    const sPtr = view.getUint32(vectorOffset, true);
-    const ePtr = view.getUint32(vectorOffset + 4, true);
+  _search(ipBytes) {
+    const ipLength = ipBytes.length;
+    const dataOffset = ipLength * 2;
+    const vectorIndex = ipBytes[0] * VECTOR_INDEX_COLS * VECTOR_INDEX_SIZE + ipBytes[1] * VECTOR_INDEX_SIZE;
+    const vector = this._read(HEADER_INFO_LENGTH + vectorIndex, 8);
+    if (!vector) return '';
+    const sPtr = readU32LE(vector, 0);
+    const ePtr = readU32LE(vector, 4);
     if (sPtr === 0 || ePtr === 0 || ePtr <= sPtr) return '';
-    const count = Math.floor((ePtr - sPtr) / indexSize);
+    const count = Math.floor((ePtr - sPtr) / this.indexSize);
     if (count <= 0) return '';
 
     let l = 0;
@@ -143,23 +283,41 @@ export class Searcher {
     let dPtr = 0;
     while (l <= h) {
       const m = (l + h) >> 1;
-      const p = sPtr + m * indexSize;
-      if (p + indexSize > buf.byteLength) break;
-      if (this._compare(bytes, p, 0) < 0) {
+      const entry = this._read(sPtr + m * this.indexSize, this.indexSize);
+      if (!entry) break;
+      if (this._compareIp(ipBytes, entry, 0) < 0) {
         h = m - 1;
-      } else if (this._compare(bytes, p, 4) > 0) {
+      } else if (this._compareIp(ipBytes, entry, ipLength) > 0) {
         l = m + 1;
       } else {
-        dLen = view.getUint16(p + 8, true);
-        dPtr = view.getUint32(p + 10, true);
+        dLen = readU16LE(entry, dataOffset);
+        dPtr = readU32LE(entry, dataOffset + 2);
         break;
       }
     }
-    if (dLen === 0 || dPtr + dLen > buf.byteLength) return '';
-    return new TextDecoder().decode(buf.subarray(dPtr, dPtr + dLen));
+    if (dLen === 0) return '';
+    const data = this._read(dPtr, dLen);
+    if (!data) return '';
+    return new TextDecoder().decode(data);
   }
 
+  /** @returns {string} region string, or '' when the address has no segment. */
+  searchIPv4(ip) {
+    if (this.version !== 4) return '';
+    const bytes = parseIPv4(ip);
+    return bytes ? this._search(bytes) : '';
+  }
+
+  /** @returns {string} region string, or '' when the address has no segment. */
+  searchIPv6(ip) {
+    if (this.version !== 6) return '';
+    const bytes = parseIPv6(ip);
+    return bytes ? this._search(bytes) : '';
+  }
+
+  /** Search an IPv4 or IPv6 address according to the xdb's IP version. */
   search(ip) {
+    if (typeof ip === 'string' && ip.includes(':')) return this.searchIPv6(ip);
     return this.searchIPv4(ip);
   }
 }
@@ -218,7 +376,9 @@ export function geoEnabled(env) {
 /** Export exists so unit tests can isolate KV caches between cases. */
 export function resetGeoCache() {
   searcherV4 = null;
+  searcherV6 = null;
   loadingV4 = null;
+  loadingV6 = null;
 }
 
 async function loadSearcherV4(env) {
@@ -233,15 +393,41 @@ async function loadSearcherV4(env) {
       return searcherV4;
     })();
     loadingV4 = pending;
-    const clear = () => {
+    const reset = () => {
       if (loadingV4 === pending) loadingV4 = null;
     };
-    pending.then(clear, clear);
+    pending.then(reset, reset);
   }
   try {
     return await loadingV4;
   } catch (error) {
     console.warn('[usage-stats] ip2region xdb load failed', error && error.message ? error.message : error);
+    return null;
+  }
+}
+
+async function loadSearcherV6(env) {
+  if (searcherV6) return searcherV6;
+  const kv = env && env.GEO_KV;
+  if (!kv || typeof kv.get !== 'function') return null;
+  if (!loadingV6) {
+    const pending = (async () => {
+      const parts = await Promise.all(XDB_V6_KEYS.map((key) => kv.get(key, 'arrayBuffer')));
+      if (parts.some((part) => !part)) throw new Error('KV v6 xdb parts missing');
+      const chunks = parts.map((part) => new Uint8Array(part));
+      if (!searcherV6) searcherV6 = new Searcher(chunks);
+      return searcherV6;
+    })();
+    loadingV6 = pending;
+    const reset = () => {
+      if (loadingV6 === pending) loadingV6 = null;
+    };
+    pending.then(reset, reset);
+  }
+  try {
+    return await loadingV6;
+  } catch (error) {
+    console.warn('[usage-stats] ip2region v6 xdb load failed', error && error.message ? error.message : error);
     return null;
   }
 }
@@ -272,10 +458,12 @@ export async function resolveGeo(env, connection, cf) {
   const now = Date.now();
   const ip = normalizeLookupIp((connection && (connection.original_ip || connection.ip)) || '');
   try {
-    if (geoEnabled(env) && isPublicIpv4(ip)) {
-      const searcher = await loadSearcherV4(env);
+    if (geoEnabled(env)) {
+      let searcher = null;
+      if (isPublicIpv4(ip)) searcher = await loadSearcherV4(env);
+      else if (isPublicIpv6(ip)) searcher = await loadSearcherV6(env);
       if (searcher) {
-        const parsed = parseRegionString(searcher.searchIPv4(ip));
+        const parsed = parseRegionString(searcher.search(ip));
         if (parsed.isChina && parsed.city) {
           return {
             country: sanitizeText(parsed.country, 16),
@@ -296,19 +484,29 @@ export async function resolveGeo(env, connection, cf) {
 }
 
 /**
- * Shared xdb-only lookup used by the offline backfill script. Returns null
- * unless the IP maps to a CN city in the xdb.
+ * Shared xdb-only lookup used by the offline backfill script. Accepts a single
+ * Searcher or an array of searchers (IPv4 and IPv6 xdb). Returns null unless
+ * the IP maps to a CN city in the xdb.
  */
-export function lookupXdbRegion(searcher, rawIp) {
+export function lookupXdbRegion(searchers, rawIp) {
   const ip = normalizeLookupIp(rawIp);
-  if (!isPublicIpv4(ip) || !searcher) return null;
-  const parsed = parseRegionString(searcher.searchIPv4(ip));
-  if (!parsed.isChina || !parsed.city) return null;
-  return {
-    ip,
-    country: sanitizeText(parsed.country, 16),
-    region: sanitizeText(parsed.region, 64),
-    city: sanitizeText(parsed.city, 64),
-    isp: sanitizeText(parsed.isp, 64),
-  };
+  if (!ip) return null;
+  const isV6 = ip.includes(':');
+  if (isV6 ? !isPublicIpv6(ip) : !isPublicIpv4(ip)) return null;
+  const list = Array.isArray(searchers) ? searchers : [searchers];
+  for (const searcher of list) {
+    if (!searcher) continue;
+    const region = isV6 ? searcher.searchIPv6(ip) : searcher.searchIPv4(ip);
+    if (!region) continue;
+    const parsed = parseRegionString(region);
+    if (!parsed.isChina || !parsed.city) continue;
+    return {
+      ip,
+      country: sanitizeText(parsed.country, 16),
+      region: sanitizeText(parsed.region, 64),
+      city: sanitizeText(parsed.city, 64),
+      isp: sanitizeText(parsed.isp, 64),
+    };
+  }
+  return null;
 }

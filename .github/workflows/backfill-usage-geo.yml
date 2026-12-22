@@ -55,8 +55,10 @@ jobs:
           ")
           echo "使用 ip2region 版本：$TAG"
           curl -fsSL "https://github.com/lionsoul2014/ip2region/raw/${TAG}/data/ip2region_v4.xdb" -o "$RUNNER_TEMP/ip2region_v4.xdb"
-          ls -lh "$RUNNER_TEMP/ip2region_v4.xdb"
+          curl -fsSL "https://github.com/lionsoul2014/ip2region/raw/${TAG}/data/ip2region_v6.xdb" -o "$RUNNER_TEMP/ip2region_v6.xdb"
+          ls -lh "$RUNNER_TEMP/ip2region_v4.xdb" "$RUNNER_TEMP/ip2region_v6.xdb"
           echo "XDB_PATH=$RUNNER_TEMP/ip2region_v4.xdb" >> "$GITHUB_ENV"
+          echo "XDB_V6_PATH=$RUNNER_TEMP/ip2region_v6.xdb" >> "$GITHUB_ENV"
       - name: 回填历史地区
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
