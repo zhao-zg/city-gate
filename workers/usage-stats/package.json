@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/validation.test.mjs tests/network.test.mjs tests/auth.test.mjs tests/stats.test.mjs tests/worker.test.mjs"
+    "test": "node --test tests/validation.test.mjs tests/network.test.mjs tests/auth.test.mjs tests/geo.test.mjs tests/stats.test.mjs tests/worker.test.mjs"
   }
 }

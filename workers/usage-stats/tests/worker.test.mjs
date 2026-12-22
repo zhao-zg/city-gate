@@ -135,6 +135,13 @@ test('report endpoint validates, writes an idempotent batch and has CORS', async
   assert.equal(args[29], '198.51.100.7'); // connection IP
   assert.equal(args[30], '198.51.100.7'); // original IP equals direct connection
   assert.equal(args[31], 0); // no proxy signal
+  assert.equal(args[32], ''); // geo_country falls back to cf (empty in tests)
+  assert.equal(args[33], '');
+  assert.equal(args[34], '');
+  assert.equal(args[35], ''); // geo_isp
+  assert.equal(args[36], 'cf'); // geo_source
+  assert.equal(args[37], '198.51.100.7'); // geo_ip
+  assert.equal(typeof args[38], 'number'); // geo_updated_at
   assert.equal(envv.DB.batchCalls[0][2].args[9],
     JSON.stringify(reportPayload().usage[0].sessions));
 });
@@ -157,6 +164,49 @@ test('proxy forwarding headers supply the original IP', async () => {
   assert.equal(args[29], '10.0.0.1');
   assert.equal(args[30], '203.0.113.9');
   assert.equal(args[31], 1);
+  assert.equal(args[37], '203.0.113.9'); // geo lookup follows original_ip
+});
+
+test('report resolves CN geo from a GEO_KV xdb and falls back to cf otherwise', async () => {
+  const HEADER = 256;
+  const VECTOR = 256 * 256 * 8;
+  const ENTRY = 14;
+  const region = '中国|广东省|深圳市|电信|CN';
+  const regionBytes = new TextEncoder().encode(region);
+  const buffer = new ArrayBuffer(HEADER + VECTOR + ENTRY + regionBytes.byteLength);
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  view.setUint16(0, 3, true);
+  view.setUint16(16, 4, true);
+  const indexStart = HEADER + VECTOR;
+  // 113.118.113.0 - 113.118.113.255, stored little-endian in the xdb index.
+  view.setUint32(indexStart, 0x71767100, true);
+  view.setUint32(indexStart + 4, 0x717671ff, true);
+  view.setUint16(indexStart + 8, regionBytes.byteLength, true);
+  view.setUint32(indexStart + 10, indexStart + ENTRY, true);
+  bytes.set(regionBytes, indexStart + ENTRY);
+  const vectorOffset = HEADER + 113 * 256 * 8 + 118 * 8;
+  view.setUint32(vectorOffset, indexStart, true);
+  view.setUint32(vectorOffset + 4, indexStart + ENTRY, true);
+  const envv = env({
+    GEO_KV: {
+      async get(key) {
+        if (key !== 'ip2region_v4.xdb') return null;
+        return buffer.slice(0);
+      },
+    },
+  });
+  const response = await handleRequest(post('/v1/report', reportPayload(), {
+    'CF-Connecting-IP': '113.118.113.77',
+  }), envv);
+  assert.equal(response.status, 200);
+  const args = envv.DB.batchCalls[0][0].args;
+  assert.equal(args[32], 'CN');
+  assert.equal(args[33], '广东省');
+  assert.equal(args[34], '深圳市');
+  assert.equal(args[35], '电信');
+  assert.equal(args[36], 'ip2region');
+  assert.equal(args[37], '113.118.113.77');
 });
 
 test('report preflight/health and failure responses are well formed', async () => {

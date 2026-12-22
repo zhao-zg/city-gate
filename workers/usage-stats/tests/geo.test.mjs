@@ -1,0 +1,220 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  Searcher,
+  geoEnabled,
+  isPublicIpv4,
+  lookupXdbRegion,
+  normalizeLookupIp,
+  parseIPv4,
+  parseRegionString,
+  resetGeoCache,
+  resolveGeo,
+} from '../src/geo.js';
+
+const HEADER = 256;
+const VECTOR = 256 * 256 * 8;
+const ENTRY = 14;
+
+/** Build a minimal v3 IPv4 xdb with a single CIDR entry per region string. */
+function buildXdb(entries) {
+  const dataParts = [];
+  let dataOffset = HEADER + VECTOR + entries.length * ENTRY;
+  const dataBytes = [];
+  const encoded = entries.map(({ region }) => {
+    const bytes = new TextEncoder().encode(region);
+    const ptr = dataOffset;
+    dataOffset += bytes.byteLength;
+    dataBytes.push(bytes);
+    return { ptr, len: bytes.byteLength };
+  });
+  const total = HEADER + VECTOR + entries.length * ENTRY + dataOffset - (HEADER + VECTOR + entries.length * ENTRY);
+  const buffer = new ArrayBuffer(total);
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  view.setUint16(0, 3, true);
+  view.setUint16(16, 4, true);
+
+  const indexStart = HEADER + VECTOR;
+  const firstByPrefix = new Map();
+  entries.forEach((entry, index) => {
+    const p = indexStart + index * ENTRY;
+    view.setUint32(p, (entry.start[0] << 24) | (entry.start[1] << 16) | (entry.start[2] << 8) | entry.start[3], true);
+    view.setUint32(p + 4, (entry.end[0] << 24) | (entry.end[1] << 16) | (entry.end[2] << 8) | entry.end[3], true);
+    view.setUint16(p + 8, encoded[index].len, true);
+    view.setUint32(p + 10, encoded[index].ptr, true);
+    const key = (entry.start[0] << 8) | entry.start[1];
+    let range = firstByPrefix.get(key);
+    if (!range) {
+      range = { start: p, end: p + ENTRY };
+      firstByPrefix.set(key, range);
+    } else {
+      range.end = p + ENTRY;
+    }
+    dataParts.push(encoded[index]);
+  });
+  // Fill data region
+  dataBytes.forEach((part, index) => {
+    bytes.set(part, encoded[index].ptr);
+  });
+  for (const [key, range] of firstByPrefix) {
+    const il0 = key >> 8;
+    const il1 = key & 0xff;
+    const vectorOffset = HEADER + il0 * 256 * 8 + il1 * 8;
+    view.setUint32(vectorOffset, range.start, true);
+    view.setUint32(vectorOffset + 4, range.end, true);
+  }
+  return buffer;
+}
+
+const CN_IP = '113.118.113.77';
+const CN_REGION = '中国|广东省|深圳市|电信|CN';
+const US_IP = '8.8.8.8';
+const US_REGION = 'United States|California|San Jose|Google|US';
+
+function sampleXdb() {
+  return buildXdb([
+    { start: [113, 118, 113, 0], end: [113, 118, 113, 255], region: CN_REGION },
+    { start: [8, 8, 8, 0], end: [8, 8, 8, 255], region: US_REGION },
+  ]);
+}
+
+function fakeKv(xdb, onGet) {
+  return {
+    async get(key, type) {
+      if (onGet) onGet(key, type);
+      if (key !== 'ip2region_v4.xdb') return null;
+      return xdb ? xdb.slice(0) : null;
+    },
+  };
+}
+
+test('parseIPv4 / normalizeLookupIp / isPublicIpv4 handle common forms', () => {
+  assert.deepEqual(Array.from(parseIPv4('1.2.3.4')), [1, 2, 3, 4]);
+  assert.equal(parseIPv4('1.2.3'), null);
+  assert.equal(parseIPv4('1.2.3.256'), null);
+  assert.equal(parseIPv4('1.2.3.x'), null);
+  assert.equal(parseIPv4(null), null);
+
+  assert.equal(normalizeLookupIp('"203.0.113.10"'), '203.0.113.10');
+  assert.equal(normalizeLookupIp('203.0.113.10:443'), '203.0.113.10');
+  assert.equal(normalizeLookupIp('[2001:db8::1]:8080'), '2001:db8::1');
+  assert.equal(normalizeLookupIp('::ffff:113.118.113.77'), '113.118.113.77');
+  assert.equal(normalizeLookupIp('  '), '');
+
+  assert.equal(isPublicIpv4('113.118.113.77'), true);
+  assert.equal(isPublicIpv4('10.0.0.1'), false);
+  assert.equal(isPublicIpv4('172.16.0.1'), false);
+  assert.equal(isPublicIpv4('192.168.1.1'), false);
+  assert.equal(isPublicIpv4('127.0.0.1'), false);
+  assert.equal(isPublicIpv4('100.64.0.1'), false);
+  assert.equal(isPublicIpv4('2001:db8::1'), false);
+});
+
+test('parseRegionString understands v3 and v2 formats', () => {
+  assert.deepEqual(parseRegionString(CN_REGION), {
+    country: 'CN', region: '广东省', city: '深圳市', isp: '电信', countryCode: 'CN', isChina: true,
+  });
+  assert.deepEqual(parseRegionString(US_REGION), {
+    country: 'US', region: 'California', city: 'San Jose', isp: 'Google', countryCode: 'US', isChina: false,
+  });
+  const v2 = parseRegionString('中国|华东|广东省|深圳市|0');
+  assert.equal(v2.region, '广东省');
+  assert.equal(v2.city, '深圳市');
+  assert.equal(v2.isChina, true);
+  assert.equal(parseRegionString('').country, '');
+});
+
+test('Searcher binary-searches a minimal xdb', () => {
+  const searcher = new Searcher(sampleXdb());
+  assert.equal(searcher.version, 4);
+  assert.equal(searcher.searchIPv4(CN_IP), CN_REGION);
+  assert.equal(searcher.search(US_IP), US_REGION);
+  assert.equal(searcher.searchIPv4('9.9.9.9'), '');
+  assert.throws(() => new Searcher(new Uint8Array(64)), /too small/);
+});
+
+test('resolveGeo prefers ip2region for CN IPv4 and caches the xdb', async () => {
+  resetGeoCache();
+  let loads = 0;
+  const env = { GEO_KV: fakeKv(sampleXdb(), () => { loads += 1; }) };
+  const connection = { ip: '113.118.113.77', original_ip: '113.118.113.77' };
+  const cf = { country: 'US', region: 'California', city: 'San Jose' };
+
+  const first = await resolveGeo(env, connection, cf);
+  assert.equal(first.source, 'ip2region');
+  assert.equal(first.country, 'CN');
+  assert.equal(first.region, '广东省');
+  assert.equal(first.city, '深圳市');
+  assert.equal(first.isp, '电信');
+  assert.equal(first.ip, '113.118.113.77');
+  assert.equal(typeof first.updated_at, 'number');
+
+  const second = await resolveGeo(env, connection, cf);
+  assert.equal(second.city, '深圳市');
+  assert.equal(loads, 1);
+});
+
+test('resolveGeo falls back to request.cf for non-CN, private, IPv6 and missing KV', async () => {
+  resetGeoCache();
+  const env = { GEO_KV: fakeKv(sampleXdb()) };
+  const cf = { country: 'us', region: 'California', city: 'San Jose' };
+
+  const nonCn = await resolveGeo(env, { ip: US_IP, original_ip: US_IP }, cf);
+  assert.equal(nonCn.source, 'cf');
+  assert.equal(nonCn.country, 'US');
+  assert.equal(nonCn.city, 'San Jose');
+  assert.equal(nonCn.isp, '');
+
+  const privateIp = await resolveGeo(env, { ip: '10.0.0.1', original_ip: '10.0.0.1' }, cf);
+  assert.equal(privateIp.source, 'cf');
+  assert.equal(privateIp.country, 'US');
+
+  const v6 = await resolveGeo(env, { ip: '2001:db8::1', original_ip: '2001:db8::1' }, cf);
+  assert.equal(v6.source, 'cf');
+
+  resetGeoCache();
+  const noKv = await resolveGeo({}, { ip: CN_IP, original_ip: CN_IP }, cf);
+  assert.equal(noKv.source, 'cf');
+  assert.equal(noKv.country, 'US');
+
+  resetGeoCache();
+  const missing = await resolveGeo({ GEO_KV: fakeKv(null) }, { ip: CN_IP, original_ip: CN_IP }, {});
+  assert.equal(missing.source, 'cf');
+  assert.equal(missing.country, '');
+  assert.equal(missing.city, '');
+});
+
+test('resolveGeo honors GEO_ENABLED=false and uses original_ip first', async () => {
+  resetGeoCache();
+  let loads = 0;
+  const env = { GEO_KV: fakeKv(sampleXdb(), () => { loads += 1; }) };
+  const disabled = await resolveGeo(
+    { ...env, GEO_ENABLED: 'false' },
+    { ip: '10.0.0.1', original_ip: CN_IP },
+    { country: 'CF' },
+  );
+  assert.equal(disabled.source, 'cf');
+  assert.equal(disabled.ip, CN_IP);
+  assert.equal(loads, 0);
+
+  assert.equal(geoEnabled({}), true);
+  assert.equal(geoEnabled({ GEO_ENABLED: '0' }), false);
+  assert.equal(geoEnabled({ GEO_ENABLED: 'off' }), false);
+  assert.equal(geoEnabled({ GEO_ENABLED: 'true' }), true);
+
+  resetGeoCache();
+  const proxied = await resolveGeo(env, { ip: '10.0.0.1', original_ip: CN_IP }, {});
+  assert.equal(proxied.source, 'ip2region');
+  assert.equal(proxied.ip, CN_IP);
+});
+
+test('lookupXdbRegion returns null for non-CN or invalid IPs', () => {
+  const searcher = new Searcher(sampleXdb());
+  assert.deepEqual(lookupXdbRegion(searcher, CN_IP), {
+    ip: CN_IP, country: 'CN', region: '广东省', city: '深圳市', isp: '电信',
+  });
+  assert.equal(lookupXdbRegion(searcher, US_IP), null);
+  assert.equal(lookupXdbRegion(searcher, '10.0.0.1'), null);
+  assert.equal(lookupXdbRegion(null, CN_IP), null);
+});

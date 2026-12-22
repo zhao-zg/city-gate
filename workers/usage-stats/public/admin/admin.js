@@ -658,9 +658,26 @@
         wide: true
       },
       {
+        key: 'geo_locations',
+        title: '地区构成（国家 · 省 · 市）',
+        note: '国内 IPv4 走离线 ip2region，其余以 Cloudflare 兜底',
+        wide: true
+      },
+      {
+        key: 'geo_sources',
+        title: '地区数据来源',
+        note: 'ip2region 国内库 / Cloudflare 兜底',
+        transform: function (row) {
+          var label = row.label || '未知';
+          if (label === 'ip2region') label = 'ip2region（国内库）';
+          else if (label === 'cf') label = 'Cloudflare 兜底';
+          return { label: label, count: row.count };
+        }
+      },
+      {
         key: 'countries',
         title: '国家 / 地区分布',
-        note: '总数 / 期末活跃',
+        note: '总数 / 期末活跃；优先离线库，缺省回退 Cloudflare',
         wide: true
       },
       {

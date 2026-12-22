@@ -11,6 +11,7 @@ import {
   validateReport,
 } from './validation.js';
 import { inspectNetwork } from './network.js';
+import { resolveGeo } from './geo.js';
 import {
   buildClearSessionCookie,
   buildSessionCookie,
@@ -101,9 +102,11 @@ INSERT INTO installations (
   first_version, last_version, platform, os_name, os_version, device_manufacturer,
   device_model, webview_version, screen_width, screen_height, dpr, locale,
   language, timezone, network, is_native, is_pwa, country, region, city, colo, asn,
-  ip, original_ip, is_proxy
+  ip, original_ip, is_proxy,
+  geo_country, geo_region, geo_city, geo_isp, geo_source, geo_ip, geo_updated_at
 ) VALUES (
-  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+  ?, ?, ?, ?, ?, ?, ?
 )
 ON CONFLICT(app, install_id) DO UPDATE SET
   id_source = excluded.id_source,
@@ -132,7 +135,14 @@ ON CONFLICT(app, install_id) DO UPDATE SET
   asn = COALESCE(excluded.asn, installations.asn),
   ip = excluded.ip,
   original_ip = excluded.original_ip,
-  is_proxy = excluded.is_proxy
+  is_proxy = excluded.is_proxy,
+  geo_country = COALESCE(NULLIF(excluded.geo_country, ''), installations.geo_country),
+  geo_region = COALESCE(NULLIF(excluded.geo_region, ''), installations.geo_region),
+  geo_city = COALESCE(NULLIF(excluded.geo_city, ''), installations.geo_city),
+  geo_isp = COALESCE(NULLIF(excluded.geo_isp, ''), installations.geo_isp),
+  geo_source = COALESCE(NULLIF(excluded.geo_source, ''), installations.geo_source),
+  geo_ip = COALESCE(NULLIF(excluded.geo_ip, ''), installations.geo_ip),
+  geo_updated_at = COALESCE(excluded.geo_updated_at, installations.geo_updated_at)
 `;
 
 const DAY_MARK_UPSERT = `
@@ -231,6 +241,7 @@ async function handleReport(request, env) {
   const asnValue = Number(cf.asn);
   const asn = Number.isFinite(asnValue) && asnValue > 0 ? Math.trunc(asnValue) : null;
   const connection = inspectNetwork(request);
+  const geo = await resolveGeo(env, connection, cf);
 
   const installArgs = [
     report.app,
@@ -265,6 +276,13 @@ async function handleReport(request, env) {
     connection.ip ? sanitizeText(connection.ip, 64) : null,
     connection.original_ip ? sanitizeText(connection.original_ip, 64) : null,
     connection.is_proxy,
+    geo.country,
+    geo.region,
+    geo.city,
+    geo.isp,
+    geo.source,
+    geo.ip,
+    geo.updated_at,
   ];
 
   const statements = [

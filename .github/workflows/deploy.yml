@@ -15,6 +15,11 @@ on:
         required: false
         type: boolean
         default: false
+      sync_usage_geo:
+        description: '同步 usage-stats 离线 IP 库（ip2region v4 xdb 上传到 GEO_KV；首次或升级库时勾选）'
+        required: false
+        type: boolean
+        default: false
   schedule:
     # 每周一 UTC 0:00 自动检查 DNS/Firewall 配置一致性
     - cron: '0 0 * * 1'
@@ -118,6 +123,8 @@ jobs:
       - name: 确保 D1 数据库并应用迁移
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          USAGE_GEO_SYNC_TOML_ONLY: '1'
           SKIP_USAGE_MIGRATIONS: ${{ github.event.inputs.skip_usage_migrations }}
         run: |
           set -euo pipefail
@@ -146,10 +153,24 @@ jobs:
           fi
           echo "使用 D1 数据库 ID：$DB_ID"
           sed -i "s|^database_id = .*|database_id = \"${DB_ID}\"|" wrangler.toml
+          node ../../scripts/update-usage-ip2region.js
           if [ "${SKIP_USAGE_MIGRATIONS:-false}" = "true" ]; then
             echo "已按 workflow_dispatch 输入跳过 usage-stats D1 迁移应用"
           else
             wrangler d1 migrations apply app-usage-stats --remote
+          fi
+      - name: 同步 usage-stats 离线 IP 库
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SYNC_USAGE_GEO: ${{ github.event.inputs.sync_usage_geo }}
+        run: |
+          set -euo pipefail
+          cd workers/usage-stats
+          if [ "${SYNC_USAGE_GEO:-false}" = "true" ]; then
+            FORCE_UPLOAD=1 node ../../scripts/update-usage-ip2region.js
+          else
+            node ../../scripts/update-usage-ip2region.js
           fi
       - name: 部署 usage-stats Worker
         env:

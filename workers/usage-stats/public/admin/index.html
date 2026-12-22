@@ -177,14 +177,14 @@
         <div class="section-head">
           <div>
             <h2>版本、设备与地区分布</h2>
-            <p class="muted">设备维度为全部已记录设备；地区来自请求的网络出口，可能受代理或 VPN 影响；代理与原 IP 为尽力识别结果</p>
+            <p class="muted">设备维度为全部已记录设备；地区优先使用离线 ip2region（国内 IPv4），其余/失败时回退 Cloudflare 推断，可能受代理或 VPN 影响；代理与原 IP 为尽力识别结果</p>
           </div>
         </div>
         <div id="breakdown-grid" class="breakdown-grid"></div>
       </section>
 
       <footer class="footer">
-        <p>口径说明：设备数按应用内的安装 ID 去重；跨应用汇总时，同一设备在不同应用中分别计数。活跃以自然日与设备为准，时长按事件累计，包含前台使用与后台朗读（NativeTTS），后台闲置不计入。地区为 Cloudflare 边缘网络推断，代理与原 IP 来自请求头/转发链识别，仅作参考。</p>
+        <p>口径说明：设备数按应用内的安装 ID 去重；跨应用汇总时，同一设备在不同应用中分别计数。活跃以自然日与设备为准，时长按事件累计，包含前台使用与后台朗读（NativeTTS），后台闲置不计入。地区优先由离线 ip2region 国内 IPv4 库解析（运营商也来自该库），其余或解析失败时回退 Cloudflare 边缘网络推断；原始 Cloudflare 字段仍保留在 country/region/city 列，代理与原 IP 来自请求头/转发链识别，仅作参考。</p>
       </footer>
     </main>
   </div>

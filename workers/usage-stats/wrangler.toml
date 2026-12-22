@@ -20,6 +20,13 @@ database_name = "app-usage-stats"
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 
+# Offline geolocation: holds the ip2region IPv4 xdb under key "ip2region_v4.xdb".
+# Create it once (CI can also auto-create it, see deploy.yml) and put the id here:
+#   npx wrangler kv namespace create GEO_KV
+[[kv_namespaces]]
+binding = "GEO_KV"
+id = "00000000000000000000000000000000"
+
 [vars]
 REPORT_TZ_OFFSET = "8"
 

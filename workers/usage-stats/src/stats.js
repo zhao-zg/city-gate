@@ -448,6 +448,30 @@ function labelOrUnknown(value) {
   return text === '' ? '未知' : text;
 }
 
+function firstGeo(...values) {
+  for (const value of values) {
+    if (value === null || value === undefined) continue;
+    const text = String(value).trim();
+    if (text !== '' && text !== '0') return text;
+  }
+  return '';
+}
+
+function geoConcat(country, region, city) {
+  const parts = [];
+  for (const value of [country, region, city]) {
+    if (value && value !== '未知' && !parts.includes(value)) parts.push(value);
+  }
+  return parts.length ? parts.join(' · ') : '未知';
+}
+
+function geoSourceLabel(value) {
+  const text = firstGeo(value);
+  if (text === 'ip2region') return 'ip2region（国内库）';
+  if (text === 'cf') return 'Cloudflare 兜底';
+  return text || '未知';
+}
+
 function osLabel(row) {
   const text = `${row.os_name || ''} ${row.os_version || ''}`.trim();
   return text || '未知';
@@ -511,7 +535,7 @@ export async function getBreakdown(db, app, fromDay, today) {
       SELECT app, install_id, last_version, is_native, is_pwa, os_name, os_version,
              webview_version, device_manufacturer, device_model, screen_width, screen_height,
              locale, language, timezone, network, id_source, is_proxy, original_ip,
-             country, region, city
+             country, region, city, geo_country, geo_region, geo_city, geo_isp, geo_source
       FROM installations
       WHERE 1=1${A.sql}`, A.binds),
     queryAll(db, `
@@ -537,9 +561,12 @@ export async function getBreakdown(db, app, fromDay, today) {
   const countries = new Map();
   const regions = new Map();
   const cities = new Map();
+  const geoLocations = new Map();
+  const geoSources = new Map();
   const activeCountries = new Map();
   const activeRegions = new Map();
   const activeCities = new Map();
+  const activeGeoLocations = new Map();
   const activePlatforms = new Map();
   const activeIds = new Set();
   const activeVersions = new Map();
@@ -605,13 +632,21 @@ export async function getBreakdown(db, app, fromDay, today) {
     incrementMap(proxy, proxyLabel(row.is_proxy));
     incrementMap(originalIps, labelOrUnknown(row.original_ip));
 
-    const country = labelOrUnknown(row.country);
+    const location = geoConcat(
+      firstGeo(row.geo_country, row.country),
+      firstGeo(row.geo_region, row.region),
+      firstGeo(row.geo_city, row.city),
+    );
+    incrementMap(geoLocations, location);
+    if (active) incrementMap(activeGeoLocations, location);
+    incrementMap(geoSources, geoSourceLabel(row.geo_source));
+    const country = labelOrUnknown(firstGeo(row.geo_country, row.country));
     incrementMap(countries, country);
     if (active) incrementMap(activeCountries, country);
-    const region = labelOrUnknown(row.region);
+    const region = labelOrUnknown(firstGeo(row.geo_region, row.region));
     incrementMap(regions, region);
     if (active) incrementMap(activeRegions, region);
-    const city = labelOrUnknown(row.city);
+    const city = labelOrUnknown(firstGeo(row.geo_city, row.city));
     incrementMap(cities, city);
     if (active) incrementMap(activeCities, city);
   }
@@ -663,6 +698,8 @@ export async function getBreakdown(db, app, fromDay, today) {
     countries: sortedGeoCounts(countries, activeCountries, 20),
     regions: sortedGeoCounts(regions, activeRegions, 20),
     cities: sortedGeoCounts(cities, activeCities, 20),
+    geo_locations: sortedGeoCounts(geoLocations, activeGeoLocations, 20),
+    geo_sources: sortedCounts(geoSources, 10),
   };
 }
 
