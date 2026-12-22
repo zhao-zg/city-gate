@@ -83,8 +83,12 @@ function sampleXdb() {
 
 const ENTRY6 = 38;
 const CN_V6_IP = '240e:3b7:100::1';
-const CN_V6_START = [0x24, 0x0e, 0x03, 0xb7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-const CN_V6_END = [0x24, 0x0e, 0x03, 0xb7, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+// A /48 end-site allocation: the smallest prefix trusted for IPv6 city results.
+const CN_V6_START = [0x24, 0x0e, 0x03, 0xb7, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const CN_V6_END = [0x24, 0x0e, 0x03, 0xb7, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+const WIDE_V6_IP = '240e:3b8:100::1';
+const WIDE_V6_START = [0x24, 0x0e, 0x03, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const WIDE_V6_END = [0x24, 0x0e, 0x03, 0xb8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 
 /** Build a minimal v3 IPv6 xdb (16-byte big-endian index entries). */
 function buildXdbV6(entries) {
@@ -132,6 +136,13 @@ function buildXdbV6(entries) {
 function sampleXdbV6() {
   return buildXdbV6([
     { start: CN_V6_START, end: CN_V6_END, region: CN_REGION },
+  ]);
+}
+
+function wideXdbV6() {
+  return buildXdbV6([
+    { start: CN_V6_START, end: CN_V6_END, region: CN_REGION },
+    { start: WIDE_V6_START, end: WIDE_V6_END, region: CN_REGION },
   ]);
 }
 
@@ -326,6 +337,39 @@ test('resolveGeo prefers ip2region for CN IPv6 from sharded KV xdb', async () =>
   const searcher = new Searcher([bytes.slice(0, split), bytes.slice(split)]);
   assert.equal(searcher.searchIPv6(CN_V6_IP), CN_REGION);
   assert.deepEqual(lookupXdbRegion([new Searcher(sampleXdb()), new Searcher(sampleXdbV6())], CN_V6_IP), {
+    ip: CN_V6_IP, country: 'CN', region: '广东省', city: '深圳市', isp: '电信',
+  });
+});
+
+test('searchRange reports the matched IPv6 range prefix length', () => {
+  const searcher = new Searcher(wideXdbV6());
+  assert.equal(searcher.searchRange(CN_V6_IP).region, CN_REGION);
+  assert.equal(searcher.searchRange(CN_V6_IP).prefixLength, 48);
+  assert.equal(searcher.searchRange(WIDE_V6_IP).region, CN_REGION);
+  assert.equal(searcher.searchRange(WIDE_V6_IP).prefixLength, 32);
+  assert.deepEqual(searcher.searchRange('2606:4700::1'), { region: '', prefixLength: 0 });
+  assert.deepEqual(searcher.searchRange(CN_IP), { region: '', prefixLength: 0 });
+});
+
+test('resolveGeo downgrades carrier-wide IPv6 ranges to request.cf', async () => {
+  resetGeoCache();
+  const v6 = wideXdbV6();
+  const bytes = new Uint8Array(v6);
+  const split = Math.ceil(bytes.byteLength / 2);
+  const env = { GEO_KV: fakeKv(sampleXdb(), undefined, [bytes.slice(0, split).buffer, bytes.slice(split).buffer]) };
+  const cf = { country: 'CN', region: '上海市', city: '上海市' };
+
+  const coarse = await resolveGeo(env, { ip: WIDE_V6_IP, original_ip: WIDE_V6_IP }, cf);
+  assert.equal(coarse.source, 'cf');
+  assert.equal(coarse.city, '上海市');
+  assert.equal(coarse.isp, '');
+
+  const specific = await resolveGeo(env, { ip: CN_V6_IP, original_ip: CN_V6_IP }, cf);
+  assert.equal(specific.source, 'ip2region');
+  assert.equal(specific.city, '深圳市');
+
+  assert.equal(lookupXdbRegion(new Searcher(wideXdbV6()), WIDE_V6_IP), null);
+  assert.deepEqual(lookupXdbRegion(new Searcher(wideXdbV6()), CN_V6_IP), {
     ip: CN_V6_IP, country: 'CN', region: '广东省', city: '深圳市', isp: '电信',
   });
 });

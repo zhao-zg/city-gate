@@ -4,8 +4,18 @@
 // loaded once per isolate from the optional GEO_KV binding and cached in
 // memory (the ~37 MB IPv6 xdb is stored as two KV chunks). No external HTTP
 // lookup is performed and IPs never leave the Worker for this.
+//
+// IPv6 xdb index ranges are much coarser than IPv4 (many carrier blocks are
+// /18-/36 and are registered to the carrier HQ, e.g. almost all of China
+// Telecom/Unicom/Mobile IPv6 space resolves to Beijing). Only ranges at /48
+// or longer are specific enough for city-level results; shorter ranges fall
+// back to Cloudflare request.cf instead.
 
 import { sanitizeText } from './validation.js';
+
+// Minimum IPv6 xdb range prefix length (leading bits) trusted for city-level
+// resolution. /48 is the conventional end-site allocation size.
+export const IPV6_MIN_CITY_PREFIX = 48;
 
 const HEADER_INFO_LENGTH = 256;
 const VECTOR_INDEX_COLS = 256;
@@ -270,17 +280,18 @@ export class Searcher {
     const dataOffset = ipLength * 2;
     const vectorIndex = ipBytes[0] * VECTOR_INDEX_COLS * VECTOR_INDEX_SIZE + ipBytes[1] * VECTOR_INDEX_SIZE;
     const vector = this._read(HEADER_INFO_LENGTH + vectorIndex, 8);
-    if (!vector) return '';
+    if (!vector) return { region: '', prefixLength: 0 };
     const sPtr = readU32LE(vector, 0);
     const ePtr = readU32LE(vector, 4);
-    if (sPtr === 0 || ePtr === 0 || ePtr <= sPtr) return '';
+    if (sPtr === 0 || ePtr === 0 || ePtr <= sPtr) return { region: '', prefixLength: 0 };
     const count = Math.floor((ePtr - sPtr) / this.indexSize);
-    if (count <= 0) return '';
+    if (count <= 0) return { region: '', prefixLength: 0 };
 
     let l = 0;
     let h = count - 1;
     let dLen = 0;
     let dPtr = 0;
+    let prefixLength = 0;
     while (l <= h) {
       const m = (l + h) >> 1;
       const entry = this._read(sPtr + m * this.indexSize, this.indexSize);
@@ -292,27 +303,28 @@ export class Searcher {
       } else {
         dLen = readU16LE(entry, dataOffset);
         dPtr = readU32LE(entry, dataOffset + 2);
+        prefixLength = rangePrefixLength(entry, ipLength);
         break;
       }
     }
-    if (dLen === 0) return '';
+    if (dLen === 0) return { region: '', prefixLength: 0 };
     const data = this._read(dPtr, dLen);
-    if (!data) return '';
-    return new TextDecoder().decode(data);
+    if (!data) return { region: '', prefixLength: 0 };
+    return { region: new TextDecoder().decode(data), prefixLength };
   }
 
   /** @returns {string} region string, or '' when the address has no segment. */
   searchIPv4(ip) {
     if (this.version !== 4) return '';
     const bytes = parseIPv4(ip);
-    return bytes ? this._search(bytes) : '';
+    return bytes ? this._search(bytes).region : '';
   }
 
   /** @returns {string} region string, or '' when the address has no segment. */
   searchIPv6(ip) {
     if (this.version !== 6) return '';
     const bytes = parseIPv6(ip);
-    return bytes ? this._search(bytes) : '';
+    return bytes ? this._search(bytes).region : '';
   }
 
   /** Search an IPv4 or IPv6 address according to the xdb's IP version. */
@@ -320,6 +332,37 @@ export class Searcher {
     if (typeof ip === 'string' && ip.includes(':')) return this.searchIPv6(ip);
     return this.searchIPv4(ip);
   }
+
+  /**
+   * Like search(), but also reports the matched index range's prefix length
+   * (number of leading bits shared by the range start and end). IPv6 ranges
+   * shorter than IPV6_MIN_CITY_PREFIX are too coarse for city-level geo.
+   */
+  searchRange(ip) {
+    const isV6 = typeof ip === 'string' && ip.includes(':');
+    if (isV6 && this.version !== 6) return { region: '', prefixLength: 0 };
+    if (!isV6 && this.version !== 4) return { region: '', prefixLength: 0 };
+    const bytes = isV6 ? parseIPv6(ip) : parseIPv4(ip);
+    if (!bytes) return { region: '', prefixLength: 0 };
+    return this._search(bytes);
+  }
+}
+
+/** Number of leading bits shared by the entry's start and end IP. */
+function rangePrefixLength(entry, ipLength) {
+  let bits = 0;
+  for (let i = 0; i < ipLength; i++) {
+    const startByte = ipLength === 4 ? entry[3 - i] : entry[i];
+    const endByte = ipLength === 4 ? entry[7 - i] : entry[ipLength + i];
+    const diff = startByte ^ endByte;
+    if (diff === 0) {
+      bits += 8;
+      continue;
+    }
+    bits += Math.clz32(diff) - 24;
+    break;
+  }
+  return bits;
 }
 
 /**
@@ -460,11 +503,16 @@ export async function resolveGeo(env, connection, cf) {
   try {
     if (geoEnabled(env)) {
       let searcher = null;
+      const isV6 = isPublicIpv6(ip);
       if (isPublicIpv4(ip)) searcher = await loadSearcherV4(env);
-      else if (isPublicIpv6(ip)) searcher = await loadSearcherV6(env);
+      else if (isV6) searcher = await loadSearcherV6(env);
       if (searcher) {
-        const parsed = parseRegionString(searcher.search(ip));
-        if (parsed.isChina && parsed.city) {
+        const found = searcher.searchRange(ip);
+        // A short IPv6 range is a carrier-wide block: its city is the carrier
+        // HQ, not the user, so fall back to request.cf instead.
+        const cityTrusted = !isV6 || found.prefixLength >= IPV6_MIN_CITY_PREFIX;
+        const parsed = parseRegionString(found.region);
+        if (cityTrusted && parsed.isChina && parsed.city) {
           return {
             country: sanitizeText(parsed.country, 16),
             region: sanitizeText(parsed.region, 64),
@@ -496,9 +544,11 @@ export function lookupXdbRegion(searchers, rawIp) {
   const list = Array.isArray(searchers) ? searchers : [searchers];
   for (const searcher of list) {
     if (!searcher) continue;
-    const region = isV6 ? searcher.searchIPv6(ip) : searcher.searchIPv4(ip);
-    if (!region) continue;
-    const parsed = parseRegionString(region);
+    if (isV6 && searcher.version !== 6) continue;
+    if (!isV6 && searcher.version !== 4) continue;
+    const found = searcher.searchRange(ip);
+    if (isV6 && found.prefixLength < IPV6_MIN_CITY_PREFIX) continue;
+    const parsed = parseRegionString(found.region);
     if (!parsed.isChina || !parsed.city) continue;
     return {
       ip,

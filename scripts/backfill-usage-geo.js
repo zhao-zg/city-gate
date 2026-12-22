@@ -2,12 +2,14 @@
 /**
  * usage-stats 历史记录地区回填脚本（可重复执行）。
  *
- * 读取 installations 中 geo_source 为空的历史行（以及此前被标记为 cf 但缺少
- * geo_ip 的 IPv6 行），用 ip2region IPv4/IPv6 xdb 解析 original_ip（代理时）或
- * ip（直连时）；仅当解析结果为中国大陆且带城市时写入
+ * 读取 installations 中 geo_source 为空的历史行、此前被标记为 cf 但缺少
+ * geo_ip 的 IPv6 行，以及此前用旧逻辑写入的 ip2region IPv6 行（xdb 的粗粒度
+ * 区间此前会被误解析为运营商总部所在城市，需要重新按阈值判定）。用 ip2region
+ * IPv4/IPv6 xdb 解析 original_ip（代理时）或 ip（直连时）；仅当解析结果为中国
+ * 大陆、带城市且 IPv6 区间为 /48 或更长时写入
  * geo_country/geo_region/geo_city/geo_isp/geo_source/geo_ip/geo_updated_at。
- * 其他行标记 geo_source = 'cf' 并记录 geo_ip，查询时继续使用原有 Cloudflare
- * 字段，因此不会再次被本脚本选中。
+ * 其他行写回 Cloudflare 字段并标记 geo_source = 'cf'，因此不会再次被本脚本
+ * 选中。
  *
  * 依赖环境变量：
  *   CLOUDFLARE_API_TOKEN、CLOUDFLARE_ACCOUNT_ID、USAGE_DATABASE_ID
@@ -75,17 +77,24 @@ async function main() {
   let processed = 0;
   let updated = 0;
   let cfMarked = 0;
+  let lastRowId = 0;
 
   while (MAX_ROWS === 0 || processed < MAX_ROWS) {
     const limit = MAX_ROWS > 0 ? Math.min(BATCH_LIMIT, MAX_ROWS - processed) : BATCH_LIMIT;
+    // Trusted IPv6 rows stay geo_source='ip2region' with an IPv6 geo_ip, so page
+    // by rowid instead of re-selecting the same rows in an endless loop.
     const rows = await d1Query(
       `SELECT rowid, app, install_id, original_ip, ip
        FROM installations
-       WHERE geo_source IS NULL OR geo_source = ''
-          OR (geo_source = 'cf' AND (geo_ip IS NULL OR geo_ip = ''))
+       WHERE rowid > ?
+         AND (geo_source IS NULL OR geo_source = ''
+              OR (geo_source = 'cf' AND (geo_ip IS NULL OR geo_ip = ''))
+              OR (geo_source = 'ip2region' AND geo_ip LIKE '%:%'))
        ORDER BY rowid LIMIT ${limit}`,
+      [lastRowId],
     );
     if (!rows.length) break;
+    lastRowId = rows[rows.length - 1].rowid;
 
     const updates = [];
     const fallback = [];
@@ -111,9 +120,13 @@ async function main() {
       updated += 1;
     }
     for (const f of fallback) {
+      // Clear any stale xdb geo_* values (e.g. a coarse IPv6 range that used to
+      // be written as ip2region) so statistics fall back to Cloudflare fields.
       // Single-row updates stay well below D1's bound-parameter limit.
       await d1Query(
-        `UPDATE installations SET geo_source = 'cf', geo_ip = ?, geo_updated_at = ?
+        `UPDATE installations SET
+           geo_country = NULL, geo_region = NULL, geo_city = NULL, geo_isp = NULL,
+           geo_source = 'cf', geo_ip = ?, geo_updated_at = ?
          WHERE rowid = ?`,
         [f.ip || null, Date.now(), f.rowid],
       );

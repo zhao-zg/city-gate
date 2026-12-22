@@ -660,7 +660,7 @@
       {
         key: 'geo_locations',
         title: '地区构成（国家 · 省 · 市）',
-        note: '国内 IPv4 走离线 ip2region，其余以 Cloudflare 兜底',
+        note: '国内 IPv4/精细 IPv6 走离线 ip2region，其余以 Cloudflare 兜底',
         wide: true
       },
       {

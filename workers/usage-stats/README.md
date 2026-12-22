@@ -7,7 +7,7 @@
 - 客户端上报：安装标识、`id_source`、应用版本、平台、设备型号/厂商、系统/WebView、屏幕、语言、时区、网络、按自然日前台使用时长与会话数（以本地自然日 00:00 的时间戳 `day_ts` 表示），以及逐次使用会话的开始/结束时间、时长与后台朗读时长。
 - 多域名容错：`endpoints` 按顺序尝试，单个域名返回非 2xx 或网络失败时自动切换下一个；全部失败也不影响使用。
 - 统计后台：总设备、今日/7 日/30 日活跃、新增、活跃率、沉默率、总使用时长、日均活跃时长、平均单次时长、单次使用时长分布、后台朗读时长、留存、每日趋势、首次上报时段/星期、版本/平台/OS/厂商/机型/屏幕/语言/时区/网络/代理使用/原 IP 分布/地区构成（国家 · 省 · 市）/地区数据来源/国家/省/市、标识来源（`android_id` / `uuid`）以及四端对比。
-- 地区解析：中国大陆 IPv4/IPv6 优先使用 KV `GEO_KV` 中的离线 `ip2region_v4.xdb` / `ip2region_v6.xdb`（按原 IP/连接 IP 解析到省、市、ISP，写入 `geo_*` 列；IPv6 库约 37MB，拆成两个 KV 分片 `ip2region_v6_part1`/`ip2region_v6_part2`）；海外、内网、库缺失或解析失败时回退 Cloudflare `request.cf`，原始 `country/region/city` 字段保持不变。
+- 地区解析：中国大陆 IPv4 以及区间足够精细（/48 或更长）的 IPv6 优先使用 KV `GEO_KV` 中的离线 `ip2region_v4.xdb` / `ip2region_v6.xdb`（按原 IP/连接 IP 解析到省、市、ISP，写入 `geo_*` 列；IPv6 库约 37MB，拆成两个 KV 分片 `ip2region_v6_part1`/`ip2region_v6_part2`）；IPv6 库的大块运营商区间（短于 /48，城市多为运营商总部所在地）不做城市级信任，与海外、内网、库缺失或解析失败一样回退 Cloudflare `request.cf`，原始 `country/region/city` 字段保持不变。
 - 存储：Cloudflare D1（免费额度内自建库）与 KV `GEO_KV`（仅离线 IP 库：v4 约 11MB + v6 两个分片共约 37MB）；无 R2；不引入第三方统计 SDK。
 - 隐私：不收集账号或用户内容；服务端记录客户端最近一次上报的连接 IP、转发链中的原 IP 与代理标记（仅管理员可见），登录限流另用 IP 的 HMAC 摘要。逐次会话数据保存开始/结束时间戳、时长与后台朗读时长，不保存具体操作内容。代理判断为请求头尽力识别；地区解析结果仅供参考。
 - 设备标识：原生 Android 使用 `@capacitor/device` 的 `Device.getId()`（`ANDROID_ID`）；清除应用数据不变；正常同签名重装通常不变。网页/PWA 或插件不可用时回退本地 UUID。
@@ -113,7 +113,7 @@ curl -X POST http://127.0.0.1:8799/v1/report \
    - 部署后在 Cloudflare 控制台设置。缺失时登录/管理 API 返回 503，不会使用默认账号。
 3. 创建 KV namespace `usage-stats-GEO`（`wrangler kv namespace create usage-stats-GEO`），并将其 `id` 写入 `wrangler.toml` 的 `GEO_KV`。CI 会自动查找/创建并重新生成该配置；`wrangler.toml` 中的全零 id 只是占位，部署前必须由 CI 或本地填写。
 4. 上传离线 IP 库（可跳过，跳过时全部回退 Cloudflare）：设置 `CLOUDFLARE_API_TOKEN`（以及可选的 `CLOUDFLARE_ACCOUNT_ID`），执行 `node city-gate/scripts/update-usage-ip2region.js`。脚本从 GitHub release 下载最新 `ip2region_v4.xdb` 与 `ip2region_v6.xdb`（v6 分片上传），版本未变则跳过，并把 namespace id 同步回 `wrangler.toml`。CI 可手动触发 `workflow_dispatch` 时勾选 `sync_usage_geo`；设 `SKIP_V6=1` 可只上传 v4。
-5. 历史行回填（可重复执行）：设置 `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`、`USAGE_DATABASE_ID` 并把 `XDB_PATH` 指向本地 `ip2region_v4.xdb`、`XDB_V6_PATH` 指向 `ip2region_v6.xdb`，执行 `node city-gate/scripts/backfill-usage-geo.js`。只处理 `geo_source` 为空的历史安装行，以及之前被标记为 `cf` 但未记录 `geo_ip` 的 IPv6 行；中国大陆且带城市的写入 `geo_*`，其余标记 `geo_source='cf'` 并记录 `geo_ip` 继续沿用 Cloudflare 字段。可先设 `BACKFILL_MAX_ROWS` 小批量试跑。
+5. 历史行回填（可重复执行）：设置 `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`、`USAGE_DATABASE_ID` 并把 `XDB_PATH` 指向本地 `ip2region_v4.xdb`、`XDB_V6_PATH` 指向 `ip2region_v6.xdb`，执行 `node city-gate/scripts/backfill-usage-geo.js`。处理 `geo_source` 为空的历史安装行、之前被标记为 `cf` 但未记录 `geo_ip` 的 IPv6 行，以及此前用旧逻辑写入的 `ip2region` IPv6 行（粗粒度区间会重新判定）；中国大陆、带城市且 IPv6 区间为 /48 或更长的写入 `geo_*`，其余清空旧 `geo_*` 并标记 `geo_source='cf'`、记录 `geo_ip`，查询时沿用 Cloudflare 字段。可先设 `BACKFILL_MAX_ROWS` 小批量试跑。
 6. 自定义域名：`wrangler.toml` 默认绑定 `usage.1189.dpdns.org` 和 `usage.zhaozg.dpdns.org` 两个自定义域，两个 zone 都必须属于账户 1。客户端按 `endpoints` 顺序尝试，前一个失败时自动回退。若改换或新增域名，需要同步修改 Worker `routes` 与四端 `usage_stats.endpoints`（或远程 `version.json` / `config.json`）。
 
 手动部署命令：
@@ -166,7 +166,7 @@ wrangler deploy
 - `usage[]` 每项用 `day_ts`（该自然日 00:00 配置时区的 UTC 毫秒值）表示日期，仍兼容旧字段 `day`（`YYYY-MM-DD`）；两种形式都要求日期严格早于服务端今天且在最近 60 天内。`active_ms` ≤ 86,400,000；`session_count` 有上限；字符串字段有长度限制。
 - `usage[].sessions` 可选，每项有 `started_at`、`ended_at`（毫秒时间戳，且 `ended_at >= started_at`）、`duration_ms`（0–86,400,000）、`background_ms`（0–`duration_ms`，缺省为 0），每天最多 1000 条。单次请求里重复的日期会取最大 `active_ms`/`session_count`，并按 `started_at` 合并会话（同一开始时间保留 `ended_at` 更晚的记录）；`background_ms` 表示该会话中应用退到后台、由原生 TTS 朗读而继续计时的时长。
 - 上报幂等 upsert：`daily_usage.active_ms`/`session_count` 取 max；新上报的 `sessions` 非空时用客户端发来的当天完整数组覆盖 `sessions_json`（客户端负责保留历史会话并在重试时发送合并后的数组），`sessions` 为空或未提供时保留库中原值；`installations` 保留首次时间和首次版本，更新最近时间、最近版本与设备快照。
-- 服务端按 `REPORT_TZ_OFFSET`（默认 `+8`）把 `day_ts` 归到统计日；客户端 `timezone_offset` 必须与之保持一致。地区优先用离线 `ip2region_v4.xdb` / `ip2region_v6.xdb` 解析原 IP（无代理时为连接 IP）：`GEO_ENABLED=true` 且 KV 可用时，仅中国大陆且带城市的 IPv4/IPv6 写入 `geo_country/geo_region/geo_city/geo_isp` 并置 `geo_source='ip2region'`；海外、内网或解析失败写入 `geo_source='cf'` 并回退 `request.cf`（原始 `country/region/city` 始终保留）。连接 IP 取 `CF-Connecting-IP`，原 IP 取转发链中首个不同地址（`Forwarded` / `X-Forwarded-For` / `X-Real-IP` / `True-Client-IP`），代理标记同时参考 `Via`、`Proxy-Connection` 与 Cloudflare 企业代理信号。以上均为服务端尽力识别，不信任请求体。
+- 服务端按 `REPORT_TZ_OFFSET`（默认 `+8`）把 `day_ts` 归到统计日；客户端 `timezone_offset` 必须与之保持一致。地区优先用离线 `ip2region_v4.xdb` / `ip2region_v6.xdb` 解析原 IP（无代理时为连接 IP）：`GEO_ENABLED=true` 且 KV 可用时，仅中国大陆、带城市且 IPv6 区间为 /48 或更长的 IPv4/IPv6 写入 `geo_country/geo_region/geo_city/geo_isp` 并置 `geo_source='ip2region'`；海外、内网、粗粒度 IPv6 区间或解析失败写入 `geo_source='cf'` 并回退 `request.cf`（原始 `country/region/city` 始终保留）。连接 IP 取 `CF-Connecting-IP`，原 IP 取转发链中首个不同地址（`Forwarded` / `X-Forwarded-For` / `X-Real-IP` / `True-Client-IP`），代理标记同时参考 `Via`、`Proxy-Connection` 与 Cloudflare 企业代理信号。以上均为服务端尽力识别，不信任请求体。
 
 ## 数据口径
 
@@ -175,7 +175,7 @@ wrangler deploy
 - **今日新增**：`first_day` 为统计日的安装数；设备只产生一次新增。
 - **使用时长**：客户端上报“早于今天”的完整自然日绝对总时长，服务端取 max；当天时长在后续打开时回填，因此最新一天的时长可能暂缺。前台使用时会计时；退到后台后只有原生 TTS 正在朗读时继续计时，后台闲置不计时。每次会话从首次计时开始，到不计时（或关闭应用）为止；跨本地自然日拆成不同天的会话。会话开始/结束用 Unix 时间戳保存，`duration_ms` 是单次会话内被计时的毫秒数，`background_ms` 是其中后台朗读部分。后台正在计时的会话也会在每次落盘时写入记录快照，进程被系统杀掉时保留最后一段。
 - **留存**：按 `first_day` 的 cohort；Dn 为 cohort 内第 n 日仍有 `daily_usage` 记录的比例；只统计已到期 cohort。
-- **地区**：展示口径优先 `geo_*` 列（中国大陆 IPv4/IPv6 由离线库解析，省/市/ISP 更接近登记地），否则回退 `country/region/city`（Cloudflare 边缘地理字段，国家较可靠，省/市为近似）；VPN/代理/移动网络仍可能偏移。后台“地区构成（国家 · 省 · 市）”会去重重复的相邻省/市名并过滤“未知”；“地区数据来源”区分 `ip2region（国内库）`、`Cloudflare 兜底` 与未记录行。
+- **地区**：展示口径优先 `geo_*` 列（中国大陆 IPv4 及精细区间 IPv6 由离线库解析，省/市/ISP 更接近登记地），否则回退 `country/region/city`（Cloudflare 边缘地理字段，国家较可靠，省/市为近似）；IPv6 库的运营商大块区间（短于 /48）城市多为运营商总部，故降级为 Cloudflare 回退；VPN/代理/移动网络仍可能偏移。后台“地区构成（国家 · 省 · 市）”会去重重复的相邻省/市名并过滤“未知”；“地区数据来源”区分 `ip2region（国内库）`、`Cloudflare 兜底` 与未记录行。
 - **IP / 代理**：`installations.ip` 保存最近一次请求的连接 IP，`original_ip` 在代理场景保存转发链原 IP（未检测到代理时等于连接 IP），`is_proxy` 为 0/1；登录限流键仍为 `HMAC(secret, client_ip)`。Cloudflare 边缘 IP 与转发头都可能被代理、VPN 或客户端伪造影响，仅供参考。
 - **时区**：客户端按 `usage_stats.timezone_offset`（默认 8）为每个自然日生成 `day_ts`，服务端用 Worker `REPORT_TZ_OFFSET` 归一化到统计日；修改 Worker 变量时需同步修改四端并发布新版本，旧日期键不重算。
 
@@ -235,4 +235,4 @@ usage_stats:
 - [ ] 退到后台闲置不计时；后台原生 TTS 朗读继续计时，时长进入会话的 `background_ms`；普通 Web Speech 在后台停止、不产生后台时长。
 - [ ] 迁移 `0003_usage_sessions.sql` 在本地与线上均已应用，`sessions_json` 存在且旧数据默认 `[]`。
 - [ ] 迁移 `0004_geo.sql` 已应用，`installations` 存在 `geo_country/geo_region/geo_city/geo_isp/geo_source/geo_ip/geo_updated_at`。
-- [ ] KV `GEO_KV` 存在且 `ip2region_v4.xdb`、`ip2region_v6_part1`/`ip2region_v6_part2` 已上传（或明确接受全部走 Cloudflare 回退）；国内 IPv4/IPv6 上报后 `geo_source='ip2region'`，海外/内网 `geo_source='cf'`，两者在“地区数据来源”和“地区构成”中正确显示。
+- [ ] KV `GEO_KV` 存在且 `ip2region_v4.xdb`、`ip2region_v6_part1`/`ip2region_v6_part2` 已上传（或明确接受全部走 Cloudflare 回退）；国内 IPv4 及精细区间（/48+）IPv6 上报后 `geo_source='ip2region'`，海外/内网/粗粒度 IPv6 区间 `geo_source='cf'`，两者在“地区数据来源”和“地区构成”中正确显示。
