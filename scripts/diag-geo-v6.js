@@ -26,21 +26,25 @@ async function main() {
   const dbId = db.uuid || db.id || db.database_id;
   console.log('D1 database id:', dbId);
   const queries = {
-    sources: `SELECT geo_source, COUNT(*) AS n, SUM(CASE WHEN geo_ip LIKE '%:%' THEN 1 ELSE 0 END) AS v6, SUM(CASE WHEN ip LIKE '%:%' THEN 1 ELSE 0 END) AS conn_v6, SUM(CASE WHEN original_ip LIKE '%:%' THEN 1 ELSE 0 END) AS orig_v6 FROM installations GROUP BY geo_source`,
-    top_cities: `SELECT geo_country, geo_region, geo_city, COUNT(*) AS n, SUM(CASE WHEN geo_ip LIKE '%:%' THEN 1 ELSE 0 END) AS v6 FROM installations GROUP BY geo_country, geo_region, geo_city ORDER BY n DESC LIMIT 20`,
-    top_countries: `SELECT geo_country, COUNT(*) AS n FROM installations GROUP BY geo_country ORDER BY n DESC LIMIT 15`,
-    v6_prefix: `SELECT substr(geo_ip, 1, 7) AS pfx, geo_region, geo_city, geo_isp, COUNT(*) AS n FROM installations WHERE geo_ip LIKE '%:%' GROUP BY pfx, geo_region, geo_city, geo_isp ORDER BY n DESC LIMIT 25`,
-    fallback: `SELECT geo_source, geo_ip, geo_region, geo_city, COUNT(*) AS n FROM installations WHERE (geo_source IS NULL OR geo_source = '') GROUP BY geo_source, geo_ip, geo_region, geo_city LIMIT 10`,
-    cf_vs_geo: `SELECT country, region, city, geo_country, geo_region, geo_city, geo_source, COUNT(*) AS n FROM installations WHERE geo_source = 'ip2region' GROUP BY country, region, city, geo_country, geo_region, geo_city, geo_source ORDER BY n DESC LIMIT 15`,
-    app_split: `SELECT app, CASE WHEN geo_region = '北京市' OR geo_city = '北京市' THEN 'beijing' ELSE 'other' END AS bucket, COUNT(*) AS n FROM installations GROUP BY app, bucket ORDER BY app, bucket`,
+    conflict_all: `SELECT CASE WHEN geo_ip LIKE '%:%' THEN 'v6' ELSE 'v4' END AS fam,
+        CASE WHEN geo_region = '北京市' THEN 'geo_bj' ELSE 'geo_other' END AS geo_bj,
+        CASE WHEN country = 'CN' AND region IN ('Beijing','beijing') THEN 'cf_bj'
+             WHEN country = 'CN' AND (region IS NULL OR region = '' OR region = '0') THEN 'cf_empty'
+             WHEN country = 'CN' THEN 'cf_other'
+             ELSE 'cf_' || COALESCE(country,'null') END AS cf_bucket,
+        COUNT(*) AS n
+      FROM installations WHERE geo_source = 'ip2region' GROUP BY fam, geo_bj, cf_bucket ORDER BY n DESC`,
+    cf_region_top: `SELECT country, region, city, COUNT(*) AS n FROM installations WHERE geo_source = 'ip2region' GROUP BY country, region, city ORDER BY n DESC LIMIT 30`,
+    bj_breakdown: `SELECT CASE WHEN geo_ip LIKE '%:%' THEN 'v6' ELSE 'v4' END AS fam, country, region, city, geo_isp, COUNT(*) AS n FROM installations WHERE geo_source = 'ip2region' AND geo_region = '北京市' GROUP BY fam, country, region, city, geo_isp ORDER BY n DESC LIMIT 30`,
+    cf_source_rows: `SELECT country, region, city, COUNT(*) AS n FROM installations WHERE geo_source = 'cf' GROUP BY country, region, city ORDER BY n DESC LIMIT 15`,
+    non_cn: `SELECT geo_country, country, geo_region, region, geo_city, city, COUNT(*) AS n FROM installations WHERE geo_source IS NOT NULL AND geo_country <> 'CN' GROUP BY geo_country, country, geo_region, region, geo_city, city ORDER BY n DESC LIMIT 15`,
+    isp_zero: `SELECT CASE WHEN geo_ip LIKE '%:%' THEN 'v6' ELSE 'v4' END AS fam, COUNT(*) AS n FROM installations WHERE geo_source = 'ip2region' AND (geo_isp IS NULL OR geo_isp = '' OR geo_isp = '0') GROUP BY fam`,
+    totals: `SELECT COUNT(*) AS total, SUM(CASE WHEN geo_source = 'ip2region' THEN 1 ELSE 0 END) AS ip2region, SUM(CASE WHEN geo_source = 'cf' THEN 1 ELSE 0 END) AS cf, SUM(CASE WHEN geo_source IS NULL OR geo_source = '' THEN 1 ELSE 0 END) AS pending FROM installations`,
   };
   for (const [name, sql] of Object.entries(queries)) {
     console.log(`\n=== ${name} ===`);
     const rows = await query(dbId, sql);
     for (const row of rows) console.log(JSON.stringify(row));
   }
-  const samples = await query(dbId, `SELECT rowid, app, install_id, ip, original_ip, is_proxy, country, region, city, geo_country, geo_region, geo_city, geo_isp, geo_source FROM installations WHERE geo_region = '北京市' ORDER BY rowid DESC LIMIT 40`);
-  console.log('\n=== beijing_samples ===');
-  for (const row of samples) console.log(JSON.stringify(row));
 }
 main().catch((e) => { console.error(e.message); process.exit(1); });
