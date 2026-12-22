@@ -130,12 +130,20 @@ async function getReleaseTag() {
   if (specified) {
     return specified.startsWith('v') ? specified : `v${specified}`;
   }
+  const headers = { 'User-Agent': 'city-gate-update-script', Accept: 'application/vnd.github+json' };
+  if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   const res = await fetch('https://api.github.com/repos/lionsoul2014/ip2region/releases/latest', {
-    headers: { 'User-Agent': 'city-gate-update-script', Accept: 'application/vnd.github+json' },
+    headers,
   });
-  if (!res.ok) throw new Error(`获取 ip2region release 失败: HTTP ${res.status}`);
+  if (!res.ok) {
+    // Shared GitHub Actions runner IPs frequently hit the unauthenticated rate
+    // limit (HTTP 403). Let the caller fall back to existing KV state instead
+    // of failing the whole deploy.
+    console.warn(`获取 ip2region release 失败: HTTP ${res.status}`);
+    return null;
+  }
   const data = await res.json();
-  return data.tag_name;
+  return data.tag_name || null;
 }
 
 async function downloadXdb(tag, name, minBytes) {
@@ -212,8 +220,6 @@ async function main() {
   }
 
   const skipV6 = process.env.SKIP_V6 === '1';
-  const tag = await getReleaseTag();
-  const currentVersion = await readKvText(namespaceId, VERSION_KEY);
   const force = process.env.FORCE_UPLOAD === '1';
   const hasV4 = await kvExists(namespaceId, V4_KEY);
   let hasV6 = false;
@@ -226,13 +232,32 @@ async function main() {
       }
     }
   }
-  const v4Fresh = hasV4 && !force;
-  const v6Fresh = skipV6 || (hasV6 && !force);
-  if (v4Fresh && v6Fresh && currentVersion === tag) {
-    console.log(`KV 已是 ${tag} 且 v4/v6 键存在，跳过（FORCE_UPLOAD=1 可强制上传）`);
-    return;
+  const allUploaded = hasV4 && (skipV6 || hasV6);
+
+  // The release lookup is only needed to decide whether the KV copy is stale.
+  const tag = await getReleaseTag();
+  if (!tag) {
+    if (allUploaded && !force) {
+      console.log('无法查询 ip2region 最新版本（可能被限流），KV 已有 xdb，跳过上传并继续部署');
+      return;
+    }
+    throw new Error('无法查询 ip2region release（可能被 GitHub API 限流，可设置 IP2REGION_VERSION 或 GITHUB_TOKEN）');
   }
 
+  let refresh = force;
+  if (allUploaded && !force) {
+    const currentVersion = await readKvText(namespaceId, VERSION_KEY);
+    if (currentVersion === tag) {
+      console.log(`KV 已是 ${tag} 且 v4/v6 键存在，跳过（FORCE_UPLOAD=1 可强制上传）`);
+      return;
+    }
+    console.log(`KV 版本 ${currentVersion || '(未知)'} 升级到 ${tag}，将重新下载并上传 xdb`);
+    refresh = true;
+  }
+  await uploadXdb(namespaceId, tag, skipV6, refresh, hasV4, hasV6);
+}
+
+async function uploadXdb(namespaceId, tag, skipV6, force, hasV4, hasV6) {
   if (!hasV4 || force) {
     const v4 = await downloadXdb(tag, 'ip2region_v4.xdb', 512 * 1024);
     await putKvValue(namespaceId, V4_KEY, v4, {

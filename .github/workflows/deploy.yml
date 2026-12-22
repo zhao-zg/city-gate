@@ -164,6 +164,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SYNC_USAGE_GEO: ${{ github.event.inputs.sync_usage_geo }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd workers/usage-stats

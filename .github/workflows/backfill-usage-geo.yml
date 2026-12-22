@@ -24,6 +24,7 @@ jobs:
       - name: 准备 D1 ID 与离线 IP 库
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd workers/usage-stats
@@ -45,9 +46,9 @@ jobs:
           echo "使用 D1 数据库 ID：$DB_ID"
           TAG=$(node -e "
             (async () => {
-              const res = await fetch('https://api.github.com/repos/lionsoul2014/ip2region/releases/latest', {
-                headers: { 'User-Agent': 'city-gate-backfill', Accept: 'application/vnd.github+json' },
-              });
+              const headers = { 'User-Agent': 'city-gate-backfill', Accept: 'application/vnd.github+json' };
+              if (process.env.GITHUB_TOKEN) headers.Authorization = 'Bearer ' + process.env.GITHUB_TOKEN;
+              const res = await fetch('https://api.github.com/repos/lionsoul2014/ip2region/releases/latest', { headers });
               if (!res.ok) throw new Error('获取 ip2region release 失败: HTTP ' + res.status);
               const data = await res.json();
               process.stdout.write(data.tag_name);
