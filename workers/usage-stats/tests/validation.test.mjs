@@ -4,6 +4,7 @@ import {
   addDays,
   dayKey,
   dayRange,
+  normalizeClientIpv4,
   parseOffset,
   validateReport,
 } from '../src/validation.js';
@@ -54,6 +55,26 @@ test('timezone helpers use the configured statistic day', () => {
   assert.deepEqual(dayRange('2026-01-01', '2026-01-03'), ['2026-01-01', '2026-01-02', '2026-01-03']);
   assert.equal(parseOffset('8', 8), 8);
   assert.equal(parseOffset('99', 8), 8);
+});
+
+test('client_ipv4 keeps only public IPv4 hints and never rejects the report', () => {
+  assert.equal(normalizeClientIpv4('8.8.8.8'), '8.8.8.8');
+  assert.equal(normalizeClientIpv4(' 113.118.113.77 '), '113.118.113.77');
+  for (const bad of [
+    '', null, undefined, 123, '10.0.0.1', '172.16.0.1', '192.168.1.1', '127.0.0.1',
+    '100.64.0.1', '169.254.1.1', '0.0.0.0', '224.0.0.1', '198.18.0.1', '203.0.113',
+    '203.0.113.9', '198.51.100.7', '2408:8207::1', '1.2.3.4<script>',
+  ]) {
+    assert.equal(normalizeClientIpv4(bad), '', `reject ${String(bad)}`);
+  }
+
+  const result = validateReport(payload({ client_ipv4: '8.8.8.8' }), NOW, 8, TODAY);
+  assert.equal(result.ok, true);
+  assert.equal(result.value.client_ipv4, '8.8.8.8');
+
+  const rejectedHint = validateReport(payload({ client_ipv4: '10.0.0.1' }), NOW, 8, TODAY);
+  assert.equal(rejectedHint.ok, true);
+  assert.equal(rejectedHint.value.client_ipv4, '');
 });
 
 test('valid report is normalized for D1', () => {

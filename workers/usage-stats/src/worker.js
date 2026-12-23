@@ -103,10 +103,11 @@ INSERT INTO installations (
   device_model, webview_version, screen_width, screen_height, dpr, locale,
   language, timezone, network, is_native, is_pwa, country, region, city, colo, asn,
   ip, original_ip, is_proxy,
-  geo_country, geo_region, geo_city, geo_isp, geo_source, geo_ip, geo_updated_at
+  geo_country, geo_region, geo_city, geo_isp, geo_source, geo_ip, geo_updated_at,
+  client_ipv4
 ) VALUES (
   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-  ?, ?, ?, ?, ?, ?, ?
+  ?, ?, ?, ?, ?, ?, ?, ?
 )
 ON CONFLICT(app, install_id) DO UPDATE SET
   id_source = excluded.id_source,
@@ -142,7 +143,8 @@ ON CONFLICT(app, install_id) DO UPDATE SET
   geo_isp = COALESCE(NULLIF(excluded.geo_isp, ''), installations.geo_isp),
   geo_source = COALESCE(NULLIF(excluded.geo_source, ''), installations.geo_source),
   geo_ip = COALESCE(NULLIF(excluded.geo_ip, ''), installations.geo_ip),
-  geo_updated_at = COALESCE(excluded.geo_updated_at, installations.geo_updated_at)
+  geo_updated_at = COALESCE(excluded.geo_updated_at, installations.geo_updated_at),
+  client_ipv4 = COALESCE(NULLIF(excluded.client_ipv4, ''), installations.client_ipv4)
 `;
 
 const DAY_MARK_UPSERT = `
@@ -241,7 +243,7 @@ async function handleReport(request, env) {
   const asnValue = Number(cf.asn);
   const asn = Number.isFinite(asnValue) && asnValue > 0 ? Math.trunc(asnValue) : null;
   const connection = inspectNetwork(request);
-  const geo = await resolveGeo(env, connection, cf);
+  const geo = await resolveGeo(env, connection, cf, report.client_ipv4);
 
   const installArgs = [
     report.app,
@@ -283,6 +285,7 @@ async function handleReport(request, env) {
     geo.source,
     geo.ip,
     geo.updated_at,
+    report.client_ipv4 || null,
   ];
 
   const statements = [

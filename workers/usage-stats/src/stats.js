@@ -2,6 +2,7 @@
 // Every query is either parameterized or interpolates only an internal whitelist.
 
 import { APPS, addDays, dayRange } from './validation.js';
+import { normalizeCityLabel, normalizeRegionLabel } from './geo-names.js';
 
 const ACTIVE_ID_EXPR = "app || ':' || install_id";
 
@@ -535,7 +536,8 @@ export async function getBreakdown(db, app, fromDay, today) {
       SELECT app, install_id, last_version, is_native, is_pwa, os_name, os_version,
              webview_version, device_manufacturer, device_model, screen_width, screen_height,
              locale, language, timezone, network, id_source, is_proxy, original_ip,
-             country, region, city, geo_country, geo_region, geo_city, geo_isp, geo_source
+             country, region, city, geo_country, geo_region, geo_city, geo_isp, geo_source,
+             client_ipv4
       FROM installations
       WHERE 1=1${A.sql}`, A.binds),
     queryAll(db, `
@@ -558,6 +560,7 @@ export async function getBreakdown(db, app, fromDay, today) {
   const idSources = new Map();
   const proxy = new Map();
   const originalIps = new Map();
+  const clientIpv4s = new Map();
   const countries = new Map();
   const regions = new Map();
   const cities = new Map();
@@ -631,22 +634,23 @@ export async function getBreakdown(db, app, fromDay, today) {
     incrementMap(idSources, labelOrUnknown(row.id_source));
     incrementMap(proxy, proxyLabel(row.is_proxy));
     incrementMap(originalIps, labelOrUnknown(row.original_ip));
+    incrementMap(clientIpv4s, labelOrUnknown(row.client_ipv4));
 
-    const location = geoConcat(
-      firstGeo(row.geo_country, row.country),
-      firstGeo(row.geo_region, row.region),
-      firstGeo(row.geo_city, row.city),
-    );
+    const country = labelOrUnknown(firstGeo(row.geo_country, row.country));
+    const regionRaw = firstGeo(row.geo_region, row.region);
+    const cityRaw = firstGeo(row.geo_city, row.city);
+    // Merge Chinese (ip2region) and English (Cloudflare) labels into one
+    // canonical display name so the same place is never counted twice.
+    const region = labelOrUnknown(normalizeRegionLabel(regionRaw));
+    const city = labelOrUnknown(normalizeCityLabel(regionRaw, cityRaw));
+    const location = geoConcat(country, region, city);
     incrementMap(geoLocations, location);
     if (active) incrementMap(activeGeoLocations, location);
     incrementMap(geoSources, geoSourceLabel(row.geo_source));
-    const country = labelOrUnknown(firstGeo(row.geo_country, row.country));
     incrementMap(countries, country);
     if (active) incrementMap(activeCountries, country);
-    const region = labelOrUnknown(firstGeo(row.geo_region, row.region));
     incrementMap(regions, region);
     if (active) incrementMap(activeRegions, region);
-    const city = labelOrUnknown(firstGeo(row.geo_city, row.city));
     incrementMap(cities, city);
     if (active) incrementMap(activeCities, city);
   }
@@ -693,6 +697,7 @@ export async function getBreakdown(db, app, fromDay, today) {
     id_sources: sortedCounts(idSources, 10),
     proxy: sortedCounts(proxy, 10),
     original_ips: sortedCounts(originalIps, 20),
+    client_ipv4s: sortedCounts(clientIpv4s, 20),
     session_stats: sessionStats.stats,
     session_durations: sessionStats.buckets,
     countries: sortedGeoCounts(countries, activeCountries, 20),

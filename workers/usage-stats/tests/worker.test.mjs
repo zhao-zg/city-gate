@@ -142,8 +142,29 @@ test('report endpoint validates, writes an idempotent batch and has CORS', async
   assert.equal(args[36], 'cf'); // geo_source
   assert.equal(args[37], '198.51.100.7'); // geo_ip
   assert.equal(typeof args[38], 'number'); // geo_updated_at
+  assert.equal(args[39], null); // client_ipv4 absent
   assert.equal(envv.DB.batchCalls[0][2].args[9],
     JSON.stringify(reportPayload().usage[0].sessions));
+});
+
+test('report stores private client_ipv4 hints as NULL without rejecting', async () => {
+  const envv = env();
+  const body = { ...reportPayload(), client_ipv4: '192.168.1.5' };
+  const response = await handleRequest(post('/v1/report', body), envv);
+  assert.equal(response.status, 200);
+  assert.equal(envv.DB.batchCalls[0][0].args[39], null);
+});
+
+test('report accepts a public client_ipv4 hint and uses it for geo when the connection IP is IPv6', async () => {
+  const envv = env();
+  const body = { ...reportPayload(), client_ipv4: '113.118.113.77' };
+  const response = await handleRequest(post('/v1/report', body, {
+    'CF-Connecting-IP': '240e:3b7:100::1',
+  }), envv);
+  assert.equal(response.status, 200);
+  const args = envv.DB.batchCalls[0][0].args;
+  assert.equal(args[39], '113.118.113.77');
+  assert.equal(args[37], '113.118.113.77'); // geo_ip follows the client hint
 });
 
 test('report bodies above the old 16 KiB limit are accepted', async () => {

@@ -278,6 +278,30 @@ test('resolveGeo honors GEO_ENABLED=false and uses original_ip first', async () 
   assert.equal(proxied.ip, CN_IP);
 });
 
+test('resolveGeo uses the client IPv4 hint only when the connection IP is not public IPv4', async () => {
+  resetGeoCache();
+  const env = { GEO_KV: fakeKv(sampleXdb()) };
+  const cf = { country: 'US', region: 'California', city: 'San Jose' };
+
+  const fromV6 = await resolveGeo(env, { ip: CN_V6_IP, original_ip: CN_V6_IP }, cf, CN_IP);
+  assert.equal(fromV6.source, 'ip2region');
+  assert.equal(fromV6.country, 'CN');
+  assert.equal(fromV6.city, '深圳市');
+  assert.equal(fromV6.ip, CN_IP);
+
+  const privateConn = await resolveGeo(env, { ip: '10.0.0.1', original_ip: '10.0.0.1' }, cf, CN_IP);
+  assert.equal(privateConn.source, 'ip2region');
+  assert.equal(privateConn.city, '深圳市');
+
+  const observedWins = await resolveGeo(env, { ip: CN_IP, original_ip: CN_IP }, cf, US_IP);
+  assert.equal(observedWins.source, 'ip2region');
+  assert.equal(observedWins.ip, CN_IP);
+
+  const badHint = await resolveGeo(env, { ip: CN_V6_IP, original_ip: CN_V6_IP }, cf, '10.0.0.9');
+  assert.equal(badHint.source, 'cf');
+  assert.equal(badHint.country, 'US');
+});
+
 test('lookupXdbRegion returns null for non-CN or invalid IPs', () => {
   const searcher = new Searcher(sampleXdb());
   assert.deepEqual(lookupXdbRegion(searcher, CN_IP), {

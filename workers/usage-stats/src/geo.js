@@ -495,11 +495,17 @@ function cfFallback(cf, ip, now) {
  * @param {object} env Worker env (GEO_KV optional, GEO_ENABLED optional)
  * @param {{ ip?: string, original_ip?: string|null }|undefined} connection
  * @param {object|undefined} cf request.cf
+ * @param {string|undefined} clientIpv4 untrusted public IPv4 reported by the client
  * @returns {Promise<{country:string,region:string,city:string,isp:string,source:string,ip:string,updated_at:number}>}
  */
-export async function resolveGeo(env, connection, cf) {
+export async function resolveGeo(env, connection, cf, clientIpv4) {
   const now = Date.now();
-  const ip = normalizeLookupIp((connection && (connection.original_ip || connection.ip)) || '');
+  const observedIp = normalizeLookupIp((connection && (connection.original_ip || connection.ip)) || '');
+  const hintIp = normalizeLookupIp(clientIpv4 || '');
+  // The connection address is preferred whenever it is a public IPv4. When
+  // the Worker only sees IPv6/private addresses, fall back to the client's
+  // self-reported public IPv4 as an untrusted lookup hint.
+  const ip = isPublicIpv4(observedIp) ? observedIp : (isPublicIpv4(hintIp) ? hintIp : observedIp);
   try {
     if (geoEnabled(env)) {
       let searcher = null;

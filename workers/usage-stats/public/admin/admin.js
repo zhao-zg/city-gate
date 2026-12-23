@@ -658,9 +658,15 @@
         wide: true
       },
       {
+        key: 'client_ipv4s',
+        title: '客户端上报 IPv4',
+        note: '客户端自行探测并上报的 IPv4，仅作参考，可能被伪造',
+        wide: true
+      },
+      {
         key: 'geo_locations',
         title: '地区构成（国家 · 省 · 市）',
-        note: '国内 IPv4/精细 IPv6 走离线 ip2region，其余以 Cloudflare 兜底',
+        note: '国内 IPv4/精细 IPv6 走离线 ip2region，其余以 Cloudflare 兜底；中英文省市名已合并',
         wide: true
       },
       {

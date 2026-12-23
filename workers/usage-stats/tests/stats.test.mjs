@@ -199,7 +199,7 @@ test('getBreakdown aggregates installs and daily rows without one query per dime
   assert.deepEqual(counts(result.id_sources), { android_id: 2, uuid: 2 });
   assert.deepEqual(counts(result.screens), { '1080×2400': 2, '1170×2532': 1, '未知': 1 });
   assert.deepEqual(counts(result.geo_locations), {
-    'HK · Hong Kong': 2,
+    'HK · 香港特别行政区 · 香港': 2,
     'US · California · Los Angeles': 1,
     '未知': 1,
   });
@@ -214,6 +214,7 @@ test('getBreakdown prefers geo_* columns and reports geo sources', async () => {
       device_manufacturer: 'Xiaomi', device_model: 'M2012', screen_width: 1080, screen_height: 2400,
       locale: 'zh-CN', language: 'zh', timezone: 'Asia/Shanghai', network: 'wifi',
       id_source: 'android_id', is_proxy: 0, original_ip: '113.118.113.77',
+      client_ipv4: '113.118.113.77',
       country: 'US', region: 'California', city: 'San Jose',
       geo_country: 'CN', geo_region: '广东省', geo_city: '深圳市', geo_isp: '电信',
       geo_source: 'ip2region',
@@ -224,6 +225,7 @@ test('getBreakdown prefers geo_* columns and reports geo sources', async () => {
       device_manufacturer: 'Xiaomi', device_model: 'M2012', screen_width: 1080, screen_height: 2400,
       locale: 'en-US', language: 'en', timezone: 'UTC', network: 'wifi',
       id_source: 'uuid', is_proxy: 0, original_ip: '8.8.8.8',
+      client_ipv4: '8.8.8.8',
       country: 'US', region: 'California', city: 'San Jose',
       geo_country: 'US', geo_region: 'California', geo_city: 'San Jose', geo_isp: '',
       geo_source: 'cf',
@@ -234,6 +236,7 @@ test('getBreakdown prefers geo_* columns and reports geo sources', async () => {
       device_manufacturer: null, device_model: null, screen_width: null, screen_height: null,
       locale: null, language: null, timezone: null, network: null,
       id_source: 'uuid', is_proxy: null, original_ip: null,
+      client_ipv4: null,
       country: 'HK', region: 'Hong Kong', city: 'Hong Kong',
       geo_country: '', geo_region: null, geo_city: '', geo_isp: '',
       geo_source: '',
@@ -250,15 +253,67 @@ test('getBreakdown prefers geo_* columns and reports geo sources', async () => {
   const result = await getBreakdown(db, 'all', '2026-01-05', '2026-01-06');
   const counts = (rows) => Object.fromEntries(rows.map((row) => [row.label, row.count]));
   assert.deepEqual(counts(result.countries), { CN: 1, HK: 1, US: 1 });
-  assert.deepEqual(counts(result.cities), { 'San Jose': 1, 深圳市: 1, 'Hong Kong': 1 });
+  assert.deepEqual(counts(result.cities), { 'San Jose': 1, 深圳市: 1, '香港': 1 });
   assert.deepEqual(counts(result.geo_locations), {
     'CN · 广东省 · 深圳市': 1,
     'US · California · San Jose': 1,
-    'HK · Hong Kong': 1,
+    'HK · 香港特别行政区 · 香港': 1,
   });
   assert.deepEqual(counts(result.geo_sources), {
     'ip2region（国内库）': 1,
     'Cloudflare 兜底': 1,
     '未知': 1,
   });
+  assert.deepEqual(counts(result.client_ipv4s), {
+    '113.118.113.77': 1,
+    '8.8.8.8': 1,
+    '未知': 1,
+  });
+});
+
+test('getBreakdown merges Chinese and English labels of the same place', async () => {
+  const installRows = [
+    {
+      app: 'bible', install_id: 'cn1', is_native: 1, is_pwa: 0,
+      country: 'CN', region: 'Guangdong', city: 'Shenzhen',
+      geo_country: 'CN', geo_region: '广东省', geo_city: '深圳市', geo_source: 'ip2region',
+    },
+    {
+      app: 'bible', install_id: 'cn2', is_native: 1, is_pwa: 0,
+      country: 'CN', region: 'Shaanxi', city: 'Xi’an',
+      geo_country: '', geo_region: '', geo_city: '', geo_source: 'cf',
+    },
+    {
+      app: 'bible', install_id: 'cn3', is_native: 0, is_pwa: 1,
+      country: 'CN', region: 'Shaanxi', city: '西安市',
+      geo_country: '', geo_region: '', geo_city: '', geo_source: 'cf',
+    },
+    {
+      app: 'bible', install_id: 'cn4', is_native: 1, is_pwa: 0,
+      country: 'CN', region: 'Guangdong', city: 'Guangzhou',
+      geo_country: '', geo_region: '', geo_city: '', geo_source: 'cf',
+    },
+    {
+      app: 'bible', install_id: 'us1', is_native: 1, is_pwa: 0,
+      country: 'US', region: 'California', city: 'San Jose',
+      geo_country: '', geo_region: '', geo_city: '', geo_source: 'cf',
+    },
+  ];
+  const dailyRows = [
+    { app: 'bible', install_id: 'cn1', version: '1.0.3', platform: 'android', sessions_json: '[]' },
+  ];
+  const db = statsDb((sql) => (/FROM installations/.test(sql) ? installRows : dailyRows));
+
+  const result = await getBreakdown(db, 'all', '2026-01-05', '2026-01-06');
+  const counts = (rows) => Object.fromEntries(rows.map((row) => [row.label, row.count]));
+
+  assert.deepEqual(counts(result.regions), { 广东省: 2, 陕西省: 2, California: 1 });
+  assert.deepEqual(counts(result.cities), { 深圳市: 1, 西安市: 2, 广州市: 1, 'San Jose': 1 });
+  assert.deepEqual(counts(result.geo_locations), {
+    'CN · 广东省 · 深圳市': 1,
+    'CN · 陕西省 · 西安市': 2,
+    'CN · 广东省 · 广州市': 1,
+    'US · California · San Jose': 1,
+  });
+  assert.equal(result.regions.find((row) => row.label === '广东省').active, 1);
 });

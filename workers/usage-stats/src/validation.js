@@ -11,6 +11,30 @@ export const MAX_SESSIONS_PER_DAY = 1000;
 
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const INSTALL_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+/**
+ * Normalize a client-reported IPv4 hint. Only public IPv4 addresses are kept;
+ * anything else (private, loopback, IPv6, malformed) becomes ''. The value is
+ * untrusted input and may be discarded without rejecting the report.
+ */
+export function normalizeClientIpv4(value) {
+  if (typeof value !== 'string') return '';
+  const text = value.trim();
+  if (!IPV4_RE.test(text)) return '';
+  const [a, b, c] = text.split('.').map(Number);
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return '';
+  if (a === 100 && b >= 64 && b <= 127) return '';
+  if (a === 169 && b === 254) return '';
+  if (a === 172 && b >= 16 && b <= 31) return '';
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return '';
+  if (a === 192 && b === 88 && c === 99) return '';
+  if (a === 192 && b === 168) return '';
+  if (a === 198 && (b === 18 || b === 19)) return '';
+  if (a === 198 && b === 51 && c === 100) return '';
+  if (a === 203 && b === 0 && c === 113) return '';
+  return text;
+}
 
 function pad2(value) {
   return String(value).padStart(2, '0');
@@ -228,6 +252,7 @@ export function validateReport(payload, nowMs, offsetHours, todayOverride) {
       ts: finiteNumber(payload.ts),
       app_version: sanitizeText(payload.app_version, 64),
       platform: PLATFORMS.includes(payload.platform) ? payload.platform : 'web',
+      client_ipv4: normalizeClientIpv4(payload.client_ipv4),
       data: {
         os_name: sanitizeText(data.os_name, 32),
         os_version: sanitizeText(data.os_version, 32),
