@@ -774,6 +774,79 @@
     renderCompare(overview.compare);
     renderTimeDistribution(overview.hours, overview.weekdays);
     renderBreakdown(breakdown);
+    renderHot(overview.hot);
+  }
+
+  function renderHot(hot) {
+    clear(els.hotCards);
+    clear(els.hotAppBody);
+    clear(els.hotShellVersions);
+    clear(els.hotContentVersions);
+    var data = hot && typeof hot === 'object' ? hot : {};
+    var summary = data.summary || {};
+    var cards = [
+      { label: '有热更活动设备', value: formatInt(summary.devices), sub: '所选时间范围内上报过热更状态' },
+      { label: '待确认升级设备', value: formatInt(summary.pending_devices), sub: '安装后尚未完成启动确认' },
+      { label: '内容检查', value: formatInt(summary.content_checks), sub: '更新 ' + formatInt(summary.content_updates) + ' · 失败 ' + formatInt(summary.content_failures) },
+      { label: '壳检查', value: formatInt(summary.shell_checks), sub: '安装 ' + formatInt(summary.shell_installs) + ' · 失败 ' + formatInt(summary.shell_failures) },
+      { label: '壳回退', value: formatInt(summary.shell_rollbacks), sub: '最近上报 ' + formatDateTime(summary.last_report_at) }
+    ];
+    cards.forEach(function (item) {
+      var card = el('article', 'metric-card');
+      card.appendChild(el('div', 'metric-label', item.label));
+      card.appendChild(el('div', 'metric-value', item.value));
+      card.appendChild(el('div', 'metric-sub', item.sub));
+      els.hotCards.appendChild(card);
+    });
+
+    var apps = Array.isArray(data.by_app) ? data.by_app : [];
+    if (!apps.length) {
+      var emptyRow = el('tr');
+      var emptyCell = el('td', 'empty-cell', '暂无热更上报数据');
+      emptyCell.colSpan = 10;
+      emptyRow.appendChild(emptyCell);
+      els.hotAppBody.appendChild(emptyRow);
+    } else {
+      apps.forEach(function (row) {
+        var tr = el('tr');
+        appendAll(tr, [
+          el('td', null, getAppLabel(row.app)),
+          el('td', null, formatInt(row.devices)),
+          el('td', null, formatInt(row.content_checks)),
+          el('td', null, formatInt(row.content_updates)),
+          el('td', null, formatInt(row.content_failures)),
+          el('td', null, formatInt(row.shell_checks)),
+          el('td', null, formatInt(row.shell_installs)),
+          el('td', null, formatInt(row.shell_failures)),
+          el('td', null, formatInt(row.shell_rollbacks)),
+          el('td', null, formatInt(row.pending_devices))
+        ]);
+        els.hotAppBody.appendChild(tr);
+      });
+    }
+
+    function renderVersionRows(tbody, rows, versionKey) {
+      var list = Array.isArray(rows) ? rows : [];
+      if (!list.length) {
+        var tr = el('tr');
+        var td = el('td', 'empty-cell', '暂无版本数据');
+        td.colSpan = 3;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+      list.forEach(function (row) {
+        var tr = el('tr');
+        appendAll(tr, [
+          el('td', null, getAppLabel(row.app)),
+          el('td', null, row[versionKey] || '—'),
+          el('td', null, formatInt(row.devices))
+        ]);
+        tbody.appendChild(tr);
+      });
+    }
+    renderVersionRows(els.hotShellVersions, data.shell_versions, 'shell_version');
+    renderVersionRows(els.hotContentVersions, data.content_versions, 'content_version');
   }
 
   function loadDashboard(forceRefresh) {
@@ -847,6 +920,10 @@
     els.retentionCards = byId('retention-cards');
     els.retentionTableBody = byId('retention-table-body');
     els.compareTableBody = byId('compare-table-body');
+    els.hotCards = byId('hot-cards');
+    els.hotAppBody = byId('hot-app-body');
+    els.hotShellVersions = byId('hot-shell-versions');
+    els.hotContentVersions = byId('hot-content-versions');
     els.hoursChart = byId('hours-chart');
     els.weekdaysChart = byId('weekdays-chart');
     els.breakdownGrid = byId('breakdown-grid');

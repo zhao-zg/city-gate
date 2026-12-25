@@ -4,6 +4,7 @@ import {
   getAppSummaries,
   getBreakdown,
   getCompare,
+  getHotSummary,
   getSeries,
   getSummaryStat,
 } from '../src/stats.js';
@@ -316,4 +317,52 @@ test('getBreakdown merges Chinese and English labels of the same place', async (
     'US · California · San Jose': 1,
   });
   assert.equal(result.regions.find((row) => row.label === '广东省').active, 1);
+});
+
+test('getHotSummary aggregates daily counters and version snapshots', async () => {
+  const dailyRows = [
+    {
+      app: 'sg', devices: 2, content_checks: 5, content_updates: 1, content_failures: 0,
+      shell_checks: 3, shell_installs: 1, shell_failures: 0, shell_rollbacks: 0,
+      last_report_at: 2000,
+    },
+    {
+      app: 'bible', devices: 3, content_checks: 10, content_updates: 2, content_failures: 1,
+      shell_checks: 8, shell_installs: 2, shell_failures: 1, shell_rollbacks: 1,
+      last_report_at: 1000,
+    },
+  ];
+  const pendingRows = [{ app: 'bible', pending_devices: 1 }];
+  const shellRows = [{ app: 'bible', shell_version: 'shell-v2', devices: 3 }];
+  const contentRows = [{ app: 'bible', content_version: 'content-v9', devices: 2 }];
+  const db = statsDb((sql) => {
+    if (/FROM hot_update_daily/.test(sql)) return dailyRows;
+    if (/hot_shell_pending = 1/.test(sql)) return pendingRows;
+    if (/hot_shell_version AS shell_version/.test(sql)) return shellRows;
+    if (/hot_content_version AS content_version/.test(sql)) return contentRows;
+    return [];
+  });
+
+  const hot = await getHotSummary(db, { app: 'all', days: 30, today: '2026-01-10' });
+  assert.equal(hot.summary.devices, 5);
+  assert.equal(hot.summary.content_checks, 15);
+  assert.equal(hot.summary.content_updates, 3);
+  assert.equal(hot.summary.content_failures, 1);
+  assert.equal(hot.summary.shell_checks, 11);
+  assert.equal(hot.summary.shell_installs, 3);
+  assert.equal(hot.summary.shell_failures, 1);
+  assert.equal(hot.summary.shell_rollbacks, 1);
+  assert.equal(hot.summary.pending_devices, 1);
+  assert.equal(hot.summary.last_report_at, 2000);
+  assert.deepEqual(hot.by_app.map((row) => row.app), ['bible', 'sg']);
+  assert.equal(hot.by_app[0].pending_devices, 1);
+  assert.deepEqual(hot.shell_versions, [{ app: 'bible', shell_version: 'shell-v2', devices: 3 }]);
+  assert.deepEqual(hot.content_versions, [{ app: 'bible', content_version: 'content-v9', devices: 2 }]);
+  assert.equal(db.calls.length, 4);
+  assert.deepEqual(db.calls[0].args, ['2025-12-12', '2026-01-10']);
+
+  const filteredDb = statsDb(() => []);
+  await getHotSummary(filteredDb, { app: 'sg', days: 7, today: '2026-01-10' });
+  assert.equal(filteredDb.calls[0].sql.includes('AND app = ?'), true);
+  assert.equal(filteredDb.calls[0].args[2], 'sg');
 });

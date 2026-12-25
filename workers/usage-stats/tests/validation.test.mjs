@@ -208,3 +208,56 @@ test('malformed session entries are rejected', () => {
     assert.equal(result.ok, false, JSON.stringify(sessions).slice(0, 80));
   }
 });
+
+test('hot reports validate the hot block and ignore usage', () => {
+  const validHot = {
+    day_ts: dayTs(TODAY),
+    content_checks: 3,
+    content_updates: 1,
+    content_failures: 0,
+    shell_checks: 2,
+    shell_installs: 1,
+    shell_failures: 0,
+    shell_rollbacks: 0,
+    shell_version: ' shell-v2 ',
+    content_version: 'content-v9',
+    storage_bytes: 12.9,
+    shell_pending: true,
+  };
+  const result = validateReport(payload({
+    type: 'hot',
+    hot: validHot,
+    usage: [{ day: YESTERDAY, active_ms: 60000, session_count: 1 }],
+  }), NOW, 8, TODAY);
+  assert.equal(result.ok, true);
+  assert.equal(result.value.type, 'hot');
+  assert.deepEqual(result.value.usage, []);
+  assert.deepEqual(result.value.hot, {
+    day: TODAY,
+    content_checks: 3,
+    content_updates: 1,
+    content_failures: 0,
+    shell_checks: 2,
+    shell_installs: 1,
+    shell_failures: 0,
+    shell_rollbacks: 0,
+    storage_bytes: 12,
+    shell_version: 'shell-v2',
+    content_version: 'content-v9',
+    shell_pending: 1,
+  });
+
+  assert.equal(validateReport(payload({ type: 'hot' }), NOW, 8, TODAY).ok, false);
+  assert.equal(validateReport(payload({
+    type: 'hot', hot: { ...validHot, day_ts: dayTs(addDays(TODAY, 1)) },
+  }), NOW, 8, TODAY).error, 'hot day in future');
+  assert.equal(validateReport(payload({
+    type: 'hot', hot: { ...validHot, day_ts: dayTs(addDays(TODAY, -8)) },
+  }), NOW, 8, TODAY).error, 'hot day too old');
+  assert.equal(validateReport(payload({
+    type: 'hot', hot: { ...validHot, content_failures: -1 },
+  }), NOW, 8, TODAY).error, 'invalid hot content_failures');
+  assert.equal(validateReport(payload({
+    type: 'hot', hot: { ...validHot, shell_installs: 'x' },
+  }), NOW, 8, TODAY).error, 'invalid hot shell_installs');
+});

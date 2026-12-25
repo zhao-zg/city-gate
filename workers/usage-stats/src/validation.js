@@ -8,6 +8,8 @@ export const PLATFORMS = ['android', 'ios', 'web'];
 export const MAX_USAGE_DAYS = 60;
 export const MAX_ACTIVE_MS_PER_DAY = 86400000;
 export const MAX_SESSIONS_PER_DAY = 1000;
+export const MAX_HOT_COUNTER = 10000000;
+export const MAX_HOT_STORAGE_BYTES = 10 * 1024 * 1024 * 1024;
 
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const INSTALL_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
@@ -131,6 +133,48 @@ function mergeSessionLists(a, b) {
     .slice(-MAX_SESSIONS_PER_DAY);
 }
 
+function hotCounter(value, max) {
+  if (value === undefined || value === null) return 0;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+  return Math.min(max, Math.floor(value));
+}
+
+/**
+ * Validate the hot-update analytics section of a `type: 'hot'` report.
+ * Returns { ok: true, value } or { ok: false, error }.
+ */
+export function validateHot(raw, offsetHours, today) {
+  if (!plainObject(raw)) return { ok: false, error: 'invalid hot payload' };
+  if (typeof raw.day_ts !== 'number' || !Number.isInteger(raw.day_ts) || raw.day_ts <= 0) {
+    return { ok: false, error: 'invalid hot day' };
+  }
+  const day = dayKey(raw.day_ts, offsetHours);
+  if (!isValidDayKey(day)) return { ok: false, error: 'invalid hot day' };
+  if (day > today) return { ok: false, error: 'hot day in future' };
+  if (day < addDays(today, -7)) return { ok: false, error: 'hot day too old' };
+
+  const counters = [
+    ['content_checks', MAX_HOT_COUNTER],
+    ['content_updates', MAX_HOT_COUNTER],
+    ['content_failures', MAX_HOT_COUNTER],
+    ['shell_checks', MAX_HOT_COUNTER],
+    ['shell_installs', MAX_HOT_COUNTER],
+    ['shell_failures', MAX_HOT_COUNTER],
+    ['shell_rollbacks', MAX_HOT_COUNTER],
+    ['storage_bytes', MAX_HOT_STORAGE_BYTES],
+  ];
+  const hot = { day };
+  for (const [name, max] of counters) {
+    const value = hotCounter(raw[name], max);
+    if (value === null) return { ok: false, error: `invalid hot ${name}` };
+    hot[name] = value;
+  }
+  hot.shell_version = sanitizeText(raw.shell_version, 64);
+  hot.content_version = sanitizeText(raw.content_version, 64);
+  hot.shell_pending = raw.shell_pending ? 1 : 0;
+  return { ok: true, value: hot };
+}
+
 function normalizeSessions(value) {
   if (value === undefined) return { ok: true, value: [] };
   if (!Array.isArray(value)) return { ok: false, error: 'sessions must be an array' };
@@ -178,7 +222,7 @@ export function validateReport(payload, nowMs, offsetHours, todayOverride) {
   if (!APPS.includes(payload.app)) return { ok: false, error: 'invalid app' };
 
   const type = payload.type === undefined ? 'open' : payload.type;
-  if (type !== 'open') return { ok: false, error: 'invalid report type' };
+  if (type !== 'open' && type !== 'hot') return { ok: false, error: 'invalid report type' };
 
   if (typeof payload.install_id !== 'string' || !INSTALL_ID_RE.test(payload.install_id)) {
     return { ok: false, error: 'invalid install_id' };
@@ -193,7 +237,7 @@ export function validateReport(payload, nowMs, offsetHours, todayOverride) {
   const screen = normalizedScreen(data.screen);
 
   const usage = [];
-  if (payload.usage !== undefined) {
+  if (type === 'open' && payload.usage !== undefined) {
     if (!Array.isArray(payload.usage)) return { ok: false, error: 'usage must be an array' };
     if (payload.usage.length > MAX_USAGE_DAYS) return { ok: false, error: 'too many usage days' };
     const oldest = addDays(today, -MAX_USAGE_DAYS);
@@ -242,6 +286,13 @@ export function validateReport(payload, nowMs, offsetHours, todayOverride) {
     usage.push(...Array.from(byDay.values()).sort((a, b) => (a.day < b.day ? -1 : 1)));
   }
 
+  let hot = null;
+  if (type === 'hot') {
+    const hotResult = validateHot(payload.hot, offsetHours, today);
+    if (!hotResult.ok) return hotResult;
+    hot = hotResult.value;
+  }
+
   return {
     ok: true,
     value: {
@@ -270,6 +321,7 @@ export function validateReport(payload, nowMs, offsetHours, todayOverride) {
         is_pwa: data.is_pwa === true,
       },
       usage,
+      hot,
     },
   };
 }

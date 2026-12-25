@@ -173,6 +173,41 @@ ON CONFLICT(app, day, install_id) DO UPDATE SET
   END
 `;
 
+const HOT_DAILY_UPSERT = `
+INSERT INTO hot_update_daily (
+  app, day, install_id, app_version, platform,
+  content_checks, content_updates, content_failures,
+  shell_checks, shell_installs, shell_failures, shell_rollbacks,
+  shell_version, content_version, storage_bytes, shell_pending,
+  first_report_at, last_report_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(app, day, install_id) DO UPDATE SET
+  app_version = COALESCE(NULLIF(excluded.app_version, ''), hot_update_daily.app_version),
+  platform = COALESCE(NULLIF(excluded.platform, ''), hot_update_daily.platform),
+  content_checks = MAX(hot_update_daily.content_checks, excluded.content_checks),
+  content_updates = MAX(hot_update_daily.content_updates, excluded.content_updates),
+  content_failures = MAX(hot_update_daily.content_failures, excluded.content_failures),
+  shell_checks = MAX(hot_update_daily.shell_checks, excluded.shell_checks),
+  shell_installs = MAX(hot_update_daily.shell_installs, excluded.shell_installs),
+  shell_failures = MAX(hot_update_daily.shell_failures, excluded.shell_failures),
+  shell_rollbacks = MAX(hot_update_daily.shell_rollbacks, excluded.shell_rollbacks),
+  shell_version = COALESCE(NULLIF(excluded.shell_version, ''), hot_update_daily.shell_version),
+  content_version = COALESCE(NULLIF(excluded.content_version, ''), hot_update_daily.content_version),
+  storage_bytes = MAX(hot_update_daily.storage_bytes, excluded.storage_bytes),
+  shell_pending = excluded.shell_pending,
+  last_report_at = excluded.last_report_at
+`;
+
+const HOT_INSTALL_UPDATE = `
+UPDATE installations SET
+  hot_shell_version = COALESCE(NULLIF(?, ''), hot_shell_version),
+  hot_content_version = COALESCE(NULLIF(?, ''), hot_content_version),
+  hot_storage_bytes = MAX(hot_storage_bytes, ?),
+  hot_shell_pending = ?,
+  hot_last_report_at = ?
+WHERE app = ? AND install_id = ?
+`;
+
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
@@ -306,6 +341,38 @@ async function handleReport(request, env) {
       usage.active_ms,
       usage.session_count,
       JSON.stringify(usage.sessions || []),
+    ));
+  }
+  if (report.type === 'hot' && report.hot) {
+    const hot = report.hot;
+    statements.push(env.DB.prepare(HOT_DAILY_UPSERT).bind(
+      report.app,
+      hot.day,
+      report.install_id,
+      report.app_version,
+      report.platform,
+      hot.content_checks,
+      hot.content_updates,
+      hot.content_failures,
+      hot.shell_checks,
+      hot.shell_installs,
+      hot.shell_failures,
+      hot.shell_rollbacks,
+      hot.shell_version,
+      hot.content_version,
+      hot.storage_bytes,
+      hot.shell_pending,
+      now,
+      now,
+    ));
+    statements.push(env.DB.prepare(HOT_INSTALL_UPDATE).bind(
+      hot.shell_version,
+      hot.content_version,
+      hot.storage_bytes,
+      hot.shell_pending,
+      now,
+      report.app,
+      report.install_id,
     ));
   }
 

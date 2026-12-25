@@ -376,3 +376,66 @@ test('admin overview is cached in the Cloudflare cache and refresh bypasses it',
     delete globalThis.caches;
   }
 });
+
+test('hot report writes hot_update_daily and installation hot snapshot', async () => {
+  const envv = env();
+  const today = dayKey(Date.now(), 0);
+  const [year, month, date] = today.split('-').map(Number);
+  const body = reportPayload();
+  body.type = 'hot';
+  delete body.usage;
+  body.hot = {
+    day_ts: Date.UTC(year, month - 1, date),
+    content_checks: 5,
+    content_updates: 2,
+    content_failures: 1,
+    shell_checks: 4,
+    shell_installs: 1,
+    shell_failures: 0,
+    shell_rollbacks: 0,
+    shell_version: 'shell-v2',
+    content_version: 'content-v9',
+    storage_bytes: 2048,
+    shell_pending: true,
+  };
+  const response = await handleRequest(post('/v1/report', body), envv);
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).ok, true);
+  assert.equal(envv.DB.batchCalls.length, 1);
+  const batch = envv.DB.batchCalls[0];
+  assert.equal(batch.length, 4);
+  assert.match(batch[2].sql, /INSERT INTO hot_update_daily/);
+  assert.match(batch[2].sql, /ON CONFLICT\(app, day, install_id\) DO UPDATE/);
+  const hotArgs = batch[2].args;
+  assert.equal(hotArgs[0], 'bible');
+  assert.equal(hotArgs[1], today);
+  assert.equal(hotArgs[2], '1234567890abcdef');
+  assert.equal(hotArgs[5], 5);
+  assert.equal(hotArgs[6], 2);
+  assert.equal(hotArgs[7], 1);
+  assert.equal(hotArgs[8], 4);
+  assert.equal(hotArgs[9], 1);
+  assert.equal(hotArgs[10], 0);
+  assert.equal(hotArgs[11], 0);
+  assert.equal(hotArgs[12], 'shell-v2');
+  assert.equal(hotArgs[13], 'content-v9');
+  assert.equal(hotArgs[14], 2048);
+  assert.equal(hotArgs[15], 1);
+  assert.match(batch[3].sql, /UPDATE installations/);
+  assert.match(batch[3].sql, /hot_shell_version = COALESCE/);
+  assert.deepEqual(batch[3].args.slice(0, 4), ['shell-v2', 'content-v9', 2048, 1]);
+  assert.equal(batch[3].args[5], 'bible');
+  assert.equal(batch[3].args[6], '1234567890abcdef');
+});
+
+test('hot report rejects invalid hot blocks', async () => {
+  const envv = env();
+  const body = reportPayload();
+  body.type = 'hot';
+  delete body.usage;
+  body.hot = { day_ts: Date.now(), content_checks: -1 };
+  const response = await handleRequest(post('/v1/report', body), envv);
+  assert.equal(response.status, 400);
+  assert.equal((await response.json()).error, 'invalid hot content_checks');
+  assert.equal(envv.DB.batchCalls.length, 0);
+});

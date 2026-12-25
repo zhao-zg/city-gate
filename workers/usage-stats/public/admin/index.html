@@ -69,6 +69,70 @@
       <section class="section">
         <div class="section-head">
           <div>
+            <h2>热更新观测</h2>
+            <p class="muted">热更检查/安装/回退/失败与当前壳、内容版本分布（来自 type=hot 上报，按统计日聚合）</p>
+          </div>
+        </div>
+        <div id="hot-cards" class="card-grid" aria-busy="true"></div>
+        <div class="two-panels">
+          <div class="panel">
+            <h3>当前壳版本分布</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>应用</th>
+                    <th>壳版本</th>
+                    <th>设备数</th>
+                  </tr>
+                </thead>
+                <tbody id="hot-shell-versions"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="panel">
+            <h3>当前内容版本分布</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>应用</th>
+                    <th>内容版本</th>
+                    <th>设备数</th>
+                  </tr>
+                </thead>
+                <tbody id="hot-content-versions"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        <div class="panel">
+          <h3>分应用热更活动</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>应用</th>
+                  <th>有热更活动设备</th>
+                  <th>内容检查</th>
+                  <th>内容更新</th>
+                  <th>内容失败</th>
+                  <th>壳检查</th>
+                  <th>壳安装</th>
+                  <th>壳失败</th>
+                  <th>壳回退</th>
+                  <th>待确认升级设备</th>
+                </tr>
+              </thead>
+              <tbody id="hot-app-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div>
             <h2>每日趋势</h2>
             <p class="muted">活跃设备、新增设备、7 日活跃与 30 日活跃</p>
           </div>

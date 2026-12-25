@@ -710,7 +710,7 @@ export async function getBreakdown(db, app, fromDay, today) {
 
 export async function getOverview(db, { app, days, today, offsetHours }) {
   const fromDay = addDays(today, -(days - 1));
-  const [series, summaries, retention, timeDistribution, lastReport, durationCutoff] =
+  const [series, summaries, retention, timeDistribution, lastReport, durationCutoff, hot] =
     await Promise.all([
       getSeries(db, app, fromDay, today),
       getAppSummaries(db, fromDay, today),
@@ -718,6 +718,7 @@ export async function getOverview(db, { app, days, today, offsetHours }) {
       getTimeDistribution(db, app, fromDay, today, offsetHours),
       getLastReport(db, app),
       getDurationCutoff(db, app, today),
+      getHotSummary(db, { app, days, today }),
     ]);
 
   const summary = aggregateSummaries(summaries, app);
@@ -759,6 +760,110 @@ export async function getOverview(db, { app, days, today, offsetHours }) {
     retention_cohorts: retention.cohorts,
     duration_cutoff_day: durationCutoff,
     last_report_at: lastReport,
+    hot,
+  };
+}
+
+const HOT_SUMMARY_KEYS = [
+  'devices',
+  'content_checks',
+  'content_updates',
+  'content_failures',
+  'shell_checks',
+  'shell_installs',
+  'shell_failures',
+  'shell_rollbacks',
+  'pending_devices',
+];
+
+function emptyHotSummary() {
+  const summary = {};
+  for (const key of HOT_SUMMARY_KEYS) summary[key] = 0;
+  summary.last_report_at = 0;
+  return summary;
+}
+
+/**
+ * 热更新观测汇总：按日统计各安装的热更检查/安装/回退/失败计数，
+ * 以及各端当前壳版本、内容版本、待确认升级与存储占用（来自 installations 最新快照）。
+ */
+export async function getHotSummary(db, { app, days, today }) {
+  const fromDay = addDays(today, -(days - 1));
+  const A = appClause(app);
+  const [dailyRows, pendingRows, shellRows, contentRows] = await Promise.all([
+    queryAll(db, `
+      SELECT app,
+        COUNT(DISTINCT install_id) AS devices,
+        SUM(content_checks) AS content_checks,
+        SUM(content_updates) AS content_updates,
+        SUM(content_failures) AS content_failures,
+        SUM(shell_checks) AS shell_checks,
+        SUM(shell_installs) AS shell_installs,
+        SUM(shell_failures) AS shell_failures,
+        SUM(shell_rollbacks) AS shell_rollbacks,
+        MAX(last_report_at) AS last_report_at
+      FROM hot_update_daily
+      WHERE day BETWEEN ? AND ?${A.sql}
+      GROUP BY app`, [fromDay, today, ...A.binds]),
+    queryAll(db, `
+      SELECT app, COUNT(*) AS pending_devices
+      FROM installations
+      WHERE hot_shell_pending = 1${A.sql}
+      GROUP BY app`, A.binds),
+    queryAll(db, `
+      SELECT app, hot_shell_version AS shell_version, COUNT(*) AS devices
+      FROM installations
+      WHERE hot_shell_version <> ''${A.sql}
+      GROUP BY app, hot_shell_version
+      ORDER BY devices DESC, app ASC
+      LIMIT 30`, A.binds),
+    queryAll(db, `
+      SELECT app, hot_content_version AS content_version, COUNT(*) AS devices
+      FROM installations
+      WHERE hot_content_version <> ''${A.sql}
+      GROUP BY app, hot_content_version
+      ORDER BY devices DESC, app ASC
+      LIMIT 30`, A.binds),
+  ]);
+
+  const summary = emptyHotSummary();
+  const byApp = new Map();
+  for (const row of dailyRows) {
+    const item = { app: row.app, ...emptyHotSummary() };
+    for (const key of HOT_SUMMARY_KEYS) {
+      item[key] = number(row[key]);
+    }
+    item.last_report_at = number(row.last_report_at);
+    byApp.set(row.app, item);
+    summary.devices += item.devices;
+    for (const key of HOT_SUMMARY_KEYS) {
+      if (key !== 'devices') summary[key] += item[key];
+    }
+    if (item.last_report_at > summary.last_report_at) summary.last_report_at = item.last_report_at;
+  }
+  for (const row of pendingRows) {
+    const item = byApp.get(row.app) || { app: row.app, ...emptyHotSummary() };
+    item.pending_devices = number(row.pending_devices);
+    byApp.set(row.app, item);
+    summary.pending_devices += item.pending_devices;
+  }
+  const order = new Map(APPS.map((name, index) => [name, index]));
+  const byAppRows = Array.from(byApp.values()).sort((a, b) =>
+    (order.get(a.app) ?? 99) - (order.get(b.app) ?? 99) || compareLabel(a.app, b.app));
+
+  return {
+    summary,
+    by_app: byAppRows,
+    shell_versions: shellRows.map((row) => ({
+      app: row.app,
+      shell_version: row.shell_version,
+      devices: number(row.devices),
+    })),
+    content_versions: contentRows.map((row) => ({
+      app: row.app,
+      content_version: row.content_version,
+      devices: number(row.devices),
+    })),
   };
 }
 
